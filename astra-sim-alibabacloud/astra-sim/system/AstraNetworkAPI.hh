@@ -115,6 +115,10 @@ class AstraNetworkAPI {
       timespec_t delta,
       void (*fun_ptr)(void* fun_arg),
       void* fun_arg) = 0;
+  virtual void sim_schedule_workload(
+      timespec_t delta, void (*fun_ptr)(void*), void* fun_arg) {
+    sim_schedule(delta, fun_ptr, fun_arg);
+  }
   virtual int sim_send(
       void* buffer,
       uint64_t count,

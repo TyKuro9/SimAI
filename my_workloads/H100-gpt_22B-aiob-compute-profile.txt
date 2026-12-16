@@ -1,0 +1,9 @@
+param_time:
+    time_gpu_min: 16647
+    time_gpu_avg: 17374
+Emb:
+    time_gpu_avg: 799
+attention:
+    time_gpu_avg: 1820
+mlp:
+    time_gpu_avg: 2478

@@ -61,10 +61,13 @@ class Layer : public Callable, public StreamStat {
   int collective_counter;
 
   std::map<int, DataSet*> fwd_pass_datasets;
+  std::map<int, std::string> fwd_repeat_cache_keys;
   std::list<Tick> started_waiting_for_fwd_pass;
   std::map<int, DataSet*> input_grad_datasets;
+  std::map<int, std::string> input_grad_repeat_cache_keys;
   std::list<Tick> started_waiting_for_input_grad;
   std::map<int, DataSet*> weight_grad_datasets;
+  std::map<int, std::string> weight_grad_repeat_cache_keys;
   std::list<Tick> started_waiting_for_weight_grad;
 
   Tick total_forward_pass_compute;
@@ -85,6 +88,13 @@ class Layer : public Callable, public StreamStat {
   CollectiveBarrier fwd_barrier;
   CollectiveBarrier wg_barrier;
   CollectiveBarrier ig_barrier;
+
+  bool fwd_communicator_acquired;
+  bool input_grad_communicator_acquired;
+  bool weight_grad_communicator_acquired;
+  int fwd_communicator_instance;
+  int input_grad_communicator_instance;
+  int weight_grad_communicator_instance;
 
   Layer(
       std::string id,
@@ -121,6 +131,12 @@ class Layer : public Callable, public StreamStat {
   bool is_fwd_pass_comm_finished_blocking();
   bool is_input_grad_comm_finished_blocking();
   bool is_weight_grad_comm_finished_blocking();
+  bool try_acquire_fwd_communicator();
+  bool try_acquire_input_grad_communicator();
+  bool try_acquire_weight_grad_communicator();
+  void release_fwd_communicator();
+  void release_input_grad_communicator();
+  void release_weight_grad_communicator();
   LayerData report(
       std::string run_name,
       int layer_num,

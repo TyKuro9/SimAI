@@ -1,0 +1,58 @@
+[
+  {
+    "verified": true,
+    "profile_verified": true,
+    "schedule": "1f1b",
+    "ranks": 256,
+    "pp_groups": 32,
+    "messages": 6720,
+    "pp_payload_bytes": 110100480,
+    "actions": 7680,
+    "jct_ns": 2700960,
+    "min_rank_compute_ticks": 630000,
+    "max_rank_compute_ticks": 630000,
+    "ranks_with_compute_send_overlap": 256,
+    "network_callbacks": 6720,
+    "case": "pp_only",
+    "last_rank": {
+      "rank": 0,
+      "stage": 0,
+      "finish_ns": 2700960,
+      "compute_ns": 630000,
+      "pp_wait_ns": 2070960,
+      "tp_wait_ns": 0,
+      "ep_wait_ns": 0,
+      "dp_wait_ns": 0,
+      "dp_exposed_ns": 0,
+      "other_ns": 0
+    }
+  },
+  {
+    "verified": true,
+    "profile_verified": true,
+    "schedule": "1f1b",
+    "ranks": 256,
+    "pp_groups": 32,
+    "messages": 6720,
+    "pp_payload_bytes": 110100480,
+    "actions": 7680,
+    "jct_ns": 9690660,
+    "min_rank_compute_ticks": 995040,
+    "max_rank_compute_ticks": 995040,
+    "ranks_with_compute_send_overlap": 256,
+    "network_callbacks": 897600,
+    "case": "mixed_ep",
+    "last_rank": {
+      "rank": 64,
+      "stage": 0,
+      "finish_ns": 9690660,
+      "compute_ns": 995040,
+      "pp_wait_ns": 6678497,
+      "tp_wait_ns": 1310248,
+      "ep_wait_ns": 349084,
+      "dp_wait_ns": 0,
+      "dp_exposed_ns": 357286,
+      "other_ns": 505
+    }
+  }
+]

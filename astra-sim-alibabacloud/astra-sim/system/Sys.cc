@@ -4,6 +4,8 @@ LICENSE file in the root directory of this source tree.
 *******************************************************************************/
 
 #include "Sys.hh"
+#include <climits>
+#include <stdexcept>
 #include "BaseStream.hh"
 #include "DataSet.hh"
 #include "MemBus.hh"
@@ -1401,8 +1403,22 @@ bool Sys::mock_nccl_grobal_group_init(){
         : workload->pipeline_model_parallelism;
     int DP_size = all_gpus[0] / (TP_size * PP_size);
     int EP_size = workload->expert_parallel_npu_group;
-    int DP_EP_size = DP_size / EP_size;
-    GlobalGroup = new MockNccl::MockNcclGroup(all_gpus[0],ngpus_per_node,TP_size,DP_size,PP_size,EP_size,DP_EP_size,NVSwitchs,gpu_type);
+    const bool independent_expert_parallel = EP_size > DP_size;
+    int DP_EP_size = independent_expert_parallel
+        ? all_gpus[0] / ((workload->pipeline != nullptr ? PP_size : 1) * EP_size)
+        : DP_size / EP_size;
+    GlobalGroup = new MockNccl::MockNcclGroup(
+        all_gpus[0],
+        ngpus_per_node,
+        TP_size,
+        DP_size,
+        PP_size,
+        EP_size,
+        DP_EP_size,
+        independent_expert_parallel,
+        NVSwitchs,
+        gpu_type,
+        workload->pipeline != nullptr);
     return true;
   }
 }
@@ -1416,7 +1432,10 @@ bool Sys::mock_nccl_comms_init(){
        : workload->pipeline_model_parallelism;
     int DP_size = all_gpus[0] / (TP_size * PP_size);
     int EP_size = workload->expert_parallel_npu_group;
-    int DP_EP_size = DP_size / EP_size;
+    const bool independent_expert_parallel = EP_size > DP_size;
+    int DP_EP_size = independent_expert_parallel
+        ? all_gpus[0] / ((workload->pipeline != nullptr ? PP_size : 1) * EP_size)
+        : DP_size / EP_size;
     MockNccl::MockNcclComm* pComm;
     if (TP_size > 1) {
       pComm = new MockNccl::MockNcclComm(id,MockNccl::GroupType::TP,GlobalGroup);
@@ -1459,7 +1478,12 @@ std::shared_ptr<void> Sys::generate_flow_model(ParallelStrategy comm_ps, uint64_
         current_state = MockNccl::State::Forward_Pass;
         break;
     }
-    return  pComm->get_flow_model(data_size,collective_type,this->workload->index,current_state);
+    // Flow IDs name completed callbacks. Do not reuse a previous iteration's
+    // graph when the pipeline returns to the same layer and phase.
+    const int64_t model_index = workload->index +
+        static_cast<int64_t>(workload->pass_counter) * workload->SIZE;
+    if (model_index > INT_MAX) throw std::overflow_error("collective model index overflow");
+    return pComm->get_flow_model(data_size,collective_type,static_cast<int>(model_index),current_state);
 }
 
 DataSet* Sys::generate_collective(
@@ -1847,7 +1871,10 @@ int Sys::flush_pending_events() {
     if (target_tick > now) {
       Sys::offset += target_tick - now;
     }
-    auto current_it = event_queue.find(Sys::boostedTick());
+    // Final-drain events may already be behind the LP's current time. Process
+    // the safe batch we selected instead of looking it up again at "now",
+    // which otherwise spins forever once the LP has advanced past target_tick.
+    auto current_it = event_queue.find(target_tick);
     if (current_it == event_queue.end()) {
       continue;
     }

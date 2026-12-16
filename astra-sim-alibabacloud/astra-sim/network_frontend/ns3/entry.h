@@ -43,6 +43,7 @@
 #include <cstdlib>
 #include <set>
 #include <unordered_map>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include <cstdlib>
@@ -50,6 +51,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <limits>
 #include <string>
 #include "astra-sim/system/RecvPacketEventHadndlerData.hh"
 #ifdef NS3_MTP
@@ -60,7 +62,6 @@
 #include "astra-sim/system/MockNcclLog.h"
 using namespace ns3;
 using namespace std;
-
 
 using ReceiverPendingKey = std::pair<std::pair<int, int>, int>;
 struct ReceiverPendingArrival {
@@ -161,6 +162,7 @@ enum class PxnPolicy {
   Off,
   Force,
   Fallback,
+  Balanced,
   Aggregate,
 };
 
@@ -175,6 +177,7 @@ struct PxnLegContext {
   AstraSim::sim_request request;
   std::vector<std::pair<int, int>> legs;
   size_t next_leg_index;
+  std::shared_ptr<size_t> remaining_leg_stripes;
 };
 
 struct Ns3PhysicalFlowSpec {
@@ -190,6 +193,7 @@ struct Ns3PhysicalFlowSpec {
   int original_dst;
   std::vector<std::pair<int, int>> pxn_legs;
   size_t next_leg_index;
+  std::shared_ptr<size_t> remaining_leg_stripes = nullptr;
 };
 
 struct Ns3DynamicChunkPlan {
@@ -321,6 +325,94 @@ uint32_t ns3_multi_qp_count() {
   return count;
 }
 
+uint32_t ns3_switch_dlb_lane_workers() {
+  static uint32_t count = []() {
+    const char* value = std::getenv("AS_NS3_SWITCH_DLB_LANE_WORKERS");
+    if (value == nullptr || value[0] == '\0') {
+      return 1U;
+    }
+    try {
+      return AstraSim::ParseNs3MultiQpCount(value);
+    } catch (const std::invalid_argument& error) {
+      MockNcclLog::getInstance()->writeLog(
+          NcclLogLevel::ERROR,
+          "Invalid AS_NS3_SWITCH_DLB_LANE_WORKERS=%s: %s",
+          value ? value : "", error.what());
+      std::exit(-1);
+    }
+  }();
+  return count;
+}
+
+uint32_t ns3_switch_dlb_lane_chunks() {
+  static uint32_t count = []() {
+    const char* value = std::getenv("AS_NS3_SWITCH_DLB_LANE_CHUNKS");
+    if (value == nullptr || value[0] == '\0') {
+      return ns3_switch_dlb_lane_workers();
+    }
+    try {
+      return AstraSim::ParseNs3DynamicChunkCount(value);
+    } catch (const std::invalid_argument& error) {
+      MockNcclLog::getInstance()->writeLog(
+          NcclLogLevel::ERROR,
+          "Invalid AS_NS3_SWITCH_DLB_LANE_CHUNKS=%s: %s",
+          value ? value : "", error.what());
+      std::exit(-1);
+    }
+  }();
+  return count;
+}
+
+uint64_t ns3_switch_dlb_lane_worker_min_bytes() {
+  static uint64_t minimum = []() {
+    const char* value = std::getenv(
+        "AS_NS3_SWITCH_DLB_LANE_WORKER_MIN_BYTES");
+    if (value == nullptr || value[0] == '\0') {
+      return uint64_t{0};
+    }
+    try {
+      size_t consumed = 0;
+      const uint64_t parsed = std::stoull(value, &consumed);
+      if (consumed != std::string(value).size()) {
+        throw std::invalid_argument("trailing characters");
+      }
+      return parsed;
+    } catch (const std::exception& error) {
+      MockNcclLog::getInstance()->writeLog(
+          NcclLogLevel::ERROR,
+          "Invalid AS_NS3_SWITCH_DLB_LANE_WORKER_MIN_BYTES=%s: %s",
+          value ? value : "", error.what());
+      std::exit(-1);
+    }
+  }();
+  return minimum;
+}
+
+uint64_t ns3_switch_dlb_lane_chunk_min_bytes() {
+  static uint64_t minimum = []() {
+    const char* value = std::getenv(
+        "AS_NS3_SWITCH_DLB_LANE_CHUNK_MIN_BYTES");
+    if (value == nullptr || value[0] == '\0') {
+      return uint64_t{0};
+    }
+    try {
+      size_t consumed = 0;
+      const uint64_t parsed = std::stoull(value, &consumed);
+      if (consumed != std::string(value).size()) {
+        throw std::invalid_argument("trailing characters");
+      }
+      return parsed;
+    } catch (const std::exception& error) {
+      MockNcclLog::getInstance()->writeLog(
+          NcclLogLevel::ERROR,
+          "Invalid AS_NS3_SWITCH_DLB_LANE_CHUNK_MIN_BYTES=%s: %s",
+          value ? value : "", error.what());
+      std::exit(-1);
+    }
+  }();
+  return minimum;
+}
+
 bool ns3_completion_log_enabled() {
   static bool enabled = []() {
     const char* value = std::getenv("AS_NS3_COMPLETION_LOG");
@@ -339,6 +431,12 @@ uint64_t ns3_env_u64(const char* name, uint64_t fallback) {
   } catch (const std::exception&) {
     return fallback;
   }
+}
+
+uint64_t ns3_switch_dlb_p2r_lane_latency_compensation_ns() {
+  static const uint64_t latency_ns = ns3_env_u64(
+      "AS_NS3_SWITCH_DLB_P2R_LANE_LATENCY_COMPENSATION_NS", 0);
+  return latency_ns;
 }
 
 bool ns3_should_log_fct(const AstraSim::ncclFlowTag& flow_tag) {
@@ -537,6 +635,60 @@ void dump_active_qps(size_t limit) {
               << " channel=" << flow_tag.channel_id
               << " flow_size=" << flow_tag.flow_size
               << std::endl;
+    if (port_key.second.first >= 0 &&
+        static_cast<uint32_t>(port_key.second.first) < n.GetN() &&
+        port_key.second.second >= 0 &&
+        static_cast<size_t>(port_key.second.second) < serverAddress.size()) {
+      Ptr<RdmaDriver> driver =
+          n.Get(port_key.second.first)->GetObject<RdmaDriver>();
+      Ptr<RdmaHw> hw = driver == nullptr ? nullptr : driver->m_rdma;
+      Ptr<RdmaQueuePair> qp = hw == nullptr
+          ? nullptr
+          : hw->GetQp(
+                serverAddress[port_key.second.second].Get(),
+                static_cast<uint16_t>(port_key.first),
+                3);
+      if (qp == nullptr) {
+        std::cerr << "    transport QP missing from sender map" << std::endl;
+      } else {
+        const uint64_t qp_key = RdmaHw::GetQpKey(
+            qp->dip.Get(), qp->sport, qp->m_pg);
+        const auto cnp = hw->qp_cnp.find(qp_key);
+        std::cerr << "    size=" << qp->GetInitialSize()
+                  << " left=" << qp->GetBytesLeft()
+                  << " snd_nxt=" << qp->snd_nxt
+                  << " snd_una=" << qp->snd_una
+                  << " on_fly=" << qp->GetOnTheFly()
+                  << " win=" << qp->GetWin()
+                  << " win_bound=" << qp->IsWinBound()
+                  << " rate_bps=" << qp->m_rate.GetBitRate()
+                  << " max_rate_bps=" << qp->m_max_rate.GetBitRate()
+                  << " cnp="
+                  << (cnp == hw->qp_cnp.end() ? 0 : cnp->second)
+                  << " selected_nic=" << qp->m_selectedNicIdx
+                  << " prepared=" << qp->m_packetDlbPrepared
+                  << " prepared_nic=" << qp->m_packetDlbPreparedNicIdx
+                  << " reassignments=" << qp->m_nicReassignments
+                  << " next_avail="
+                  << qp->m_nextAvail.GetNanoSeconds()
+                  << std::endl;
+        for (const auto& lane : qp->m_packetDlbLaneOutstandingBytes) {
+          std::cerr << "    lane=" << lane.first
+                    << " outstanding=" << lane.second
+                    << " lane_win=" << qp->GetPacketDlbLaneWindow(lane.first);
+          if (lane.first < hw->m_nic.size() &&
+              hw->m_nic[lane.first].dev != nullptr) {
+            std::cerr << " paused="
+                      << hw->m_nic[lane.first].dev->IsPriorityPaused(qp->m_pg)
+                      << " qps="
+                      << (hw->m_nic[lane.first].qpGrp == nullptr
+                              ? 0
+                              : hw->m_nic[lane.first].qpGrp->GetN());
+          }
+          std::cerr << std::endl;
+        }
+      }
+    }
   }
 
   printed = 0;
@@ -600,8 +752,19 @@ void dump_receive_mismatch(size_t limit) {
       const auto& flow_tag = pending->second.front().flow_tag;
       std::cerr << " flow_id=" << flow_tag.current_flow_id
                 << " channel=" << flow_tag.channel_id
+                << " chunk=" << flow_tag.chunk_id
                 << " sender=" << flow_tag.sender_node
-                << " receiver=" << flow_tag.receiver_node;
+                << " receiver=" << flow_tag.receiver_node
+                << " flow_size=" << flow_tag.flow_size
+                << " children=";
+      for (size_t index = 0;
+           index < flow_tag.tree_flow_list.size() && index < 8;
+           ++index) {
+        if (index != 0) {
+          std::cerr << ",";
+        }
+        std::cerr << flow_tag.tree_flow_list[index];
+      }
     }
     std::cerr << std::endl;
   }
@@ -616,7 +779,9 @@ void dump_receive_mismatch(size_t limit) {
     std::cerr << "  expected tag=" << key.first
               << " src=" << key.second.first
               << " dst=" << key.second.second
-              << " queued=" << expected.second.size();
+              << " queued=" << expected.second.size()
+              << " count="
+              << (expected.second.empty() ? 0 : expected.second.front().count);
     if (!expected.second.empty()) {
       auto* ehd = static_cast<AstraSim::RecvPacketEventHadndlerData*>(
           expected.second.front().fun_arg);
@@ -627,6 +792,17 @@ void dump_receive_mismatch(size_t limit) {
                   << " channel=" << ehd->flowTag.channel_id
                   << " sender=" << ehd->flowTag.sender_node
                   << " receiver=" << ehd->flowTag.receiver_node
+                  << " flow_size=" << ehd->flowTag.flow_size
+                  << " acceptable=";
+        for (size_t index = 0;
+             index < ehd->flowTag.tree_flow_list.size() && index < 8;
+             ++index) {
+          if (index != 0) {
+            std::cerr << ",";
+          }
+          std::cerr << ehd->flowTag.tree_flow_list[index];
+        }
+        std::cerr
                   << " stream=" << ehd->stream_num
                   << " phase_generation=" << ehd->phase_generation;
         if (ehd->owner != nullptr) {
@@ -902,12 +1078,15 @@ PxnPolicy ns3_pxn_policy() {
       if (policy_env == "fallback") {
         return PxnPolicy::Fallback;
       }
+      if (policy_env == "balanced") {
+        return PxnPolicy::Balanced;
+      }
       if (policy_env == "aggregate") {
         return PxnPolicy::Aggregate;
       }
       MockNcclLog::getInstance()->writeLog(
           NcclLogLevel::ERROR,
-          "Unknown AS_PXN_POLICY=%s, expected off/force/fallback/aggregate",
+          "Unknown AS_PXN_POLICY=%s, expected off/force/fallback/balanced/aggregate",
           policy_env.c_str());
       exit(-1);
     }
@@ -929,6 +1108,8 @@ const char* ns3_pxn_policy_name(PxnPolicy policy) {
       return "force";
     case PxnPolicy::Fallback:
       return "fallback";
+    case PxnPolicy::Balanced:
+      return "balanced";
     case PxnPolicy::Aggregate:
       return "aggregate";
   }
@@ -969,17 +1150,14 @@ bool ns3_has_direct_route(int src, int dst) {
 }
 
 bool ns3_should_use_pxn(int src, int dst) {
-  if (!ns3_needs_pxn(src, dst)) {
-    return false;
-  }
-
   switch (ns3_pxn_policy()) {
     case PxnPolicy::Off:
       return false;
     case PxnPolicy::Force:
     case PxnPolicy::Aggregate:
-      return true;
+      return ns3_needs_pxn(src, dst) || !ns3_has_direct_route(src, dst);
     case PxnPolicy::Fallback:
+    case PxnPolicy::Balanced:
       return !ns3_has_direct_route(src, dst);
   }
   return false;
@@ -1100,7 +1278,32 @@ int ns3_pxn_proxy(int src, int dst) {
   return (src / gpus) * gpus + (dst % gpus);
 }
 
-Ns3PxnPlan ns3_build_pxn_plan(int src, int dst) {
+Ns3PxnPlan ns3_balance_destination_proxy(int src, int dst, uint64_t bytes) {
+  // Cumulative proxy payload in this simulation, counted once before QP splitting.
+  // Do not infer physical rails from logical rank offsets after placement.
+  static std::mutex proxy_mutex;
+  static std::unordered_map<int, uint64_t> assigned;
+  std::lock_guard<std::mutex> guard(proxy_mutex);
+  int best = -1;
+  Ns3PxnPlan selected;
+  for (int candidate : ns3_local_gpu_candidates(dst)) {
+    if (candidate == dst ||
+        (best >= 0 && assigned[candidate] >= assigned[best])) {
+      continue;
+    }
+    auto plan = ns3_make_plan_from_proxies(src, dst, src, candidate);
+    if (plan.use_pxn) {
+      best = candidate;
+      selected = std::move(plan);
+    }
+  }
+  if (best >= 0) {
+    assigned[best] += bytes;
+  }
+  return selected;
+}
+
+Ns3PxnPlan ns3_build_pxn_plan(int src, int dst, uint64_t bytes) {
   Ns3PxnPlan plan;
   bool direct_available = ns3_has_direct_route(src, dst);
   bool cross_rail = ns3_needs_pxn(src, dst);
@@ -1110,7 +1313,7 @@ Ns3PxnPlan ns3_build_pxn_plan(int src, int dst) {
     return plan;
   }
 
-  if (policy == PxnPolicy::Fallback && direct_available) {
+  if ((policy == PxnPolicy::Fallback || policy == PxnPolicy::Balanced) && direct_available) {
     return plan;
   }
 
@@ -1124,6 +1327,12 @@ Ns3PxnPlan ns3_build_pxn_plan(int src, int dst) {
   }
 
   if (!direct_available) {
+    if (policy == PxnPolicy::Balanced) {
+      plan = ns3_balance_destination_proxy(src, dst, bytes);
+      if (plan.use_pxn) {
+        return plan;
+      }
+    }
     return ns3_find_generic_pxn_plan(src, dst);
   }
 
@@ -1139,6 +1348,15 @@ bool fallback_task_accepts_flow_tag(
     return true;
   }
   const AstraSim::ncclFlowTag& expected = ehd->flowTag;
+  // Explicit PP tags identify a specific pass/microbatch/direction. A late
+  // arrival from another microbatch must never satisfy this dependency.
+  const auto pp_tag = [](int tag) { return tag >= 0x20000000 && tag < 0x40000000; };
+  if (pp_tag(expected.tag_id) || pp_tag(flowTag.tag_id)) {
+    return expected.tag_id == flowTag.tag_id &&
+           expected.sender_node == flowTag.sender_node &&
+           expected.receiver_node == flowTag.receiver_node &&
+           expected.flow_size == flowTag.flow_size;
+  }
   if (expected.receiver_node >= 0 &&
       flowTag.receiver_node != expected.receiver_node) {
     return false;
@@ -1146,12 +1364,29 @@ bool fallback_task_accepts_flow_tag(
   if (expected.channel_id >= 0 && flowTag.channel_id != expected.channel_id) {
     return false;
   }
+
+  // A quiescent final drain may expose a stale tree dependency tag after the
+  // physical receive has already completed.  The receive itself is still
+  // unambiguous when its route, byte count (checked by the caller), channel,
+  // chunk, and original flow size agree.  Keep this fallback narrower than
+  // the normal exact-tag path so it cannot consume a different collective.
+  const uint64_t unset_flow_size = std::numeric_limits<uint64_t>::max();
+  const bool receive_signature_matches =
+      (expected.sender_node < 0 ||
+       flowTag.sender_node == expected.sender_node) &&
+      (expected.receiver_node < 0 ||
+       flowTag.receiver_node == expected.receiver_node) &&
+      (expected.chunk_id < 0 || flowTag.chunk_id < 0 ||
+       flowTag.chunk_id == expected.chunk_id) &&
+      (expected.flow_size == unset_flow_size ||
+       flowTag.flow_size == unset_flow_size ||
+       flowTag.flow_size == expected.flow_size);
   if (ehd->flow_id >= 0 && !flowTag.tree_flow_list.empty() &&
       std::find(
           flowTag.tree_flow_list.begin(),
           flowTag.tree_flow_list.end(),
           ehd->flow_id) == flowTag.tree_flow_list.end()) {
-    return false;
+    return receive_signature_matches;
   }
   if (expected.tree_flow_list.empty() || flowTag.tree_flow_list.empty()) {
     return true;
@@ -1164,7 +1399,7 @@ bool fallback_task_accepts_flow_tag(
             expected.tree_flow_list.begin(),
             expected.tree_flow_list.end(),
             next_flow_id) == expected.tree_flow_list.end()) {
-      return false;
+      return receive_signature_matches;
     }
   }
   return true;
@@ -1358,6 +1593,58 @@ bool is_receive_finished(int src,int dst,AstraSim::ncclFlowTag flowTag){
   return false;
 }
 
+bool ns3_direct_qp_launch_enabled() {
+  static const bool enabled = []() {
+    const char* value = std::getenv("AS_NS3_DIRECT_QP_LAUNCH");
+    return value != nullptr && value[0] != '\0' && std::string(value) != "0";
+  }();
+  return enabled;
+}
+
+struct Ns3DirectQpLaunch {
+  uint32_t src;
+  uint32_t dst;
+  uint64_t tag;
+  uint64_t bytes;
+  uint16_t priority_group;
+  Ipv4Address source_ip;
+  Ipv4Address destination_ip;
+  uint16_t source_port;
+  uint16_t destination_port;
+  uint32_t window;
+  uint64_t base_rtt;
+  uint32_t source_nic_ordinal_hint;
+  uint32_t source_path_parallelism;
+  bool nvls_enabled;
+};
+
+void ns3_direct_qp_noop() {}
+
+void ns3_start_direct_qp(Ns3DirectQpLaunch launch) {
+  Ptr<RdmaDriver> rdma = n.Get(launch.src)->GetObject<RdmaDriver>();
+  if (launch.nvls_enabled) {
+    rdma->EnbaleNVLS();
+  } else {
+    rdma->DisableNVLS();
+  }
+  rdma->AddQueuePair(
+      launch.src,
+      launch.dst,
+      launch.tag,
+      launch.bytes,
+      launch.priority_group,
+      launch.source_ip,
+      launch.destination_ip,
+      launch.source_port,
+      launch.destination_port,
+      launch.window,
+      launch.base_rtt,
+      launch.source_nic_ordinal_hint,
+      launch.source_path_parallelism,
+      MakeCallback(&ns3_direct_qp_noop),
+      MakeCallback(&ns3_direct_qp_noop));
+}
+
 void ns3_launch_physical_subflow(
     const Ns3PhysicalFlowSpec& flow,
     uint64_t bytes,
@@ -1402,6 +1689,7 @@ void ns3_launch_physical_subflow(
       ctx.request = flow.request;
       ctx.legs = flow.pxn_legs;
       ctx.next_leg_index = flow.next_leg_index;
+      ctx.remaining_leg_stripes = flow.remaining_leg_stripes;
       pxn_leg_context[flow_key] = ctx;
       pxn_sender_leg_context[flow_key] = ctx;
       pxn_log_context = ctx;
@@ -1454,6 +1742,42 @@ void ns3_launch_physical_subflow(
 
   const int pg = 3;
   const int dport = 100;
+  const uint32_t qp_window =
+      has_win
+          ? (global_t == 1
+                 ? maxBdp
+                 : pairBdp[n.Get(flow.src)][n.Get(flow.dst)])
+          : 0;
+  const uint64_t qp_base_rtt =
+      global_t == 1 ? maxRtt : pairRtt[flow.src][flow.dst];
+  uint32_t source_nic_ordinal_hint =
+      std::numeric_limits<uint32_t>::max();
+  uint32_t qp_source_path_parallelism = 1;
+  const bool switch_dlb_lane_worker =
+      stripe_count > 1 &&
+      flow.leg_kind == PxnLegKind::None &&
+      AstraSim::IsNs3SwitchDlbPolicy(ns3_routing_policy()) &&
+      ns3_switch_dlb_lane_workers() > 1;
+  if (dynamic_plan_id != 0 ||
+      (flow.leg_kind == PxnLegKind::None &&
+       AstraSim::IsNs3MultiQpDlbPolicy(ns3_routing_policy())) ||
+      switch_dlb_lane_worker) {
+    const uint32_t source_nic_width =
+        switch_dlb_lane_worker
+            ? ns3_switch_dlb_lane_workers()
+            : AstraSim::IsNs3MultiQpDlbPolicy(ns3_routing_policy())
+            ? ns3_multi_qp_count()
+            : ns3_spray_width();
+    source_nic_ordinal_hint = worker_ordinal % source_nic_width;
+  }
+  if (switch_dlb_lane_worker) {
+    qp_source_path_parallelism = ns3_switch_dlb_lane_workers();
+  }
+  if (dynamic_plan_id != 0 &&
+      AstraSim::IsNs3DisjointChunkPolicy(ns3_routing_policy())) {
+    qp_source_path_parallelism =
+        std::max<uint32_t>(1, source_path_parallelism);
+  }
   RdmaClientHelper client_helper(
       pg,
       serverAddress[flow.src],
@@ -1461,12 +1785,8 @@ void ns3_launch_physical_subflow(
       port,
       dport,
       packet_count,
-      has_win
-          ? (global_t == 1
-                 ? maxBdp
-                 : pairBdp[n.Get(flow.src)][n.Get(flow.dst)])
-          : 0,
-      global_t == 1 ? maxRtt : pairRtt[flow.src][flow.dst],
+      qp_window,
+      qp_base_rtt,
       flow.msg_handler,
       flow.fun_arg,
       flow.tag,
@@ -1477,27 +1797,47 @@ void ns3_launch_physical_subflow(
   }
   if (dynamic_plan_id != 0 ||
       (flow.leg_kind == PxnLegKind::None &&
-       AstraSim::IsNs3MultiQpDlbPolicy(ns3_routing_policy()))) {
-    const uint32_t source_nic_width =
-        AstraSim::IsNs3MultiQpDlbPolicy(ns3_routing_policy())
-            ? ns3_multi_qp_count()
-            : ns3_spray_width();
+       AstraSim::IsNs3MultiQpDlbPolicy(ns3_routing_policy())) ||
+      switch_dlb_lane_worker) {
     client_helper.SetAttribute(
         "SourceNicOrdinalHint",
-        UintegerValue(worker_ordinal % source_nic_width));
+        UintegerValue(source_nic_ordinal_hint));
   }
-  if (dynamic_plan_id != 0 &&
-      AstraSim::IsNs3DisjointChunkPolicy(ns3_routing_policy())) {
+  if ((dynamic_plan_id != 0 &&
+       AstraSim::IsNs3DisjointChunkPolicy(ns3_routing_policy())) ||
+      switch_dlb_lane_worker) {
     client_helper.SetAttribute(
         "SourcePathParallelism",
-        UintegerValue(std::max<uint32_t>(1, source_path_parallelism)));
+        UintegerValue(qp_source_path_parallelism));
   }
   {
     #ifdef NS3_MTP
     MtpInterface::explicitCriticalSection cs;
     #endif
-    ApplicationContainer app_con = client_helper.Install(n.Get(flow.src));
-    app_con.Start(Time(send_lat));
+    if (ns3_direct_qp_launch_enabled()) {
+      Simulator::ScheduleWithContext(
+          flow.src,
+          Time(send_lat),
+          &ns3_start_direct_qp,
+          Ns3DirectQpLaunch{
+              static_cast<uint32_t>(flow.src),
+              static_cast<uint32_t>(flow.dst),
+              static_cast<uint64_t>(flow.tag),
+              packet_count,
+              static_cast<uint16_t>(pg),
+              serverAddress[flow.src],
+              serverAddress[flow.dst],
+              static_cast<uint16_t>(port),
+              static_cast<uint16_t>(dport),
+              qp_window,
+              qp_base_rtt,
+              source_nic_ordinal_hint,
+              qp_source_path_parallelism,
+              flow.request.flowTag.nvls_on});
+    } else {
+      ApplicationContainer app_con = client_helper.Install(n.Get(flow.src));
+      app_con.Start(Time(send_lat));
+    }
     if (flow.leg_kind != PxnLegKind::Local &&
         (dynamic_plan_id == 0 || !dynamic_work_stealing)) {
       const auto logical_key = std::make_pair(
@@ -1533,11 +1873,18 @@ bool ns3_launch_dynamic_chunk(
     bytes = plan.chunk_bytes[stripe_index];
     flow = plan.flow;
     work_stealing = plan.work_stealing;
-    source_path_parallelism = 0;
-    for (size_t worker = worker_ordinal % 2;
-         worker < plan.concurrency;
-         worker += 2) {
-      ++source_path_parallelism;
+    if (AstraSim::IsNs3SwitchDlbPolicy(ns3_routing_policy()) &&
+        ns3_switch_dlb_lane_workers() > 1) {
+      // Preserve the pre-split byte count used by OOO eligibility. Source
+      // NIC assignment still uses worker_ordinal and the worker count.
+      source_path_parallelism = stripe_count;
+    } else {
+      source_path_parallelism = 0;
+      for (size_t worker = worker_ordinal % 2;
+           worker < plan.concurrency;
+           worker += 2) {
+        ++source_path_parallelism;
+      }
     }
   }
   ns3_launch_physical_subflow(
@@ -1631,6 +1978,23 @@ void SendFlowPhysical(int src, int dst, uint64_t maxPacketCount,
   const bool multi_qp_dlb =
       uses_fabric && leg_kind == PxnLegKind::None &&
       AstraSim::IsNs3MultiQpDlbPolicy(ns3_routing_policy());
+  const bool switch_dlb_lane_workers =
+      uses_fabric && leg_kind == PxnLegKind::None &&
+      AstraSim::IsNs3SwitchDlbPolicy(ns3_routing_policy()) &&
+      ns3_switch_dlb_lane_workers() > 1 &&
+      maxPacketCount >= ns3_switch_dlb_lane_worker_min_bytes();
+  const uint32_t switch_dlb_worker_count =
+      switch_dlb_lane_workers ? ns3_switch_dlb_lane_workers() : 1;
+  const uint32_t switch_dlb_chunk_count =
+      switch_dlb_lane_workers
+          ? std::max(
+                switch_dlb_worker_count,
+                ns3_switch_dlb_lane_chunks())
+          : 1;
+  const bool switch_dlb_dynamic_chunks =
+      switch_dlb_lane_workers &&
+      switch_dlb_chunk_count > switch_dlb_worker_count &&
+      maxPacketCount >= ns3_switch_dlb_lane_chunk_min_bytes();
   uint32_t stripe_count = 1;
   if (uses_fabric) {
     ns3_routing_fabric_leg_count.fetch_add(1, std::memory_order_relaxed);
@@ -1641,6 +2005,12 @@ void SendFlowPhysical(int src, int dst, uint64_t maxPacketCount,
     } else if (multi_qp_dlb) {
       stripe_count = AstraSim::EffectiveNs3SprayWidth(
           maxPacketCount, ns3_multi_qp_count());
+    } else if (switch_dlb_lane_workers) {
+      stripe_count = AstraSim::EffectiveNs3SprayWidth(
+          maxPacketCount,
+          switch_dlb_dynamic_chunks
+              ? switch_dlb_chunk_count
+              : switch_dlb_worker_count);
     } else if (AstraSim::IsNs3SprayPolicy(ns3_routing_policy())) {
       stripe_count =
           AstraSim::EffectiveNs3SprayWidth(maxPacketCount, ns3_spray_width());
@@ -1664,10 +2034,24 @@ void SendFlowPhysical(int src, int dst, uint64_t maxPacketCount,
       original_dst,
       pxn_legs,
       next_leg_index};
-  const std::vector<uint64_t> stripe_bytes =
+  std::vector<uint64_t> stripe_bytes =
       AstraSim::SplitNs3SprayBytes(maxPacketCount, stripe_count);
+  const bool p2r_latency_compensated_lanes =
+      switch_dlb_lane_workers && !switch_dlb_dynamic_chunks &&
+      (switch_dlb_worker_count == 3 || switch_dlb_worker_count == 4) &&
+      stripe_bytes.size() == switch_dlb_worker_count &&
+      gpus_per_server > 0 &&
+      src % static_cast<int>(gpus_per_server) ==
+          dst % static_cast<int>(gpus_per_server) &&
+      ns3_switch_dlb_p2r_lane_latency_compensation_ns() > 0;
+  if (p2r_latency_compensated_lanes) {
+    stripe_bytes = AstraSim::SplitNs3P2rLatencyCompensatedBytes(
+        maxPacketCount,
+        switch_dlb_worker_count,
+        ns3_switch_dlb_p2r_lane_latency_compensation_ns());
+  }
 
-  if (dynamic_chunk) {
+  if (dynamic_chunk || switch_dlb_dynamic_chunks) {
     uint64_t plan_id = ns3_next_dynamic_plan_id.fetch_add(
         1, std::memory_order_relaxed);
     if (plan_id == 0) {
@@ -1677,23 +2061,29 @@ void SendFlowPhysical(int src, int dst, uint64_t maxPacketCount,
     {
       std::lock_guard<std::mutex> guard(ns3_dynamic_chunk_mutex);
       const size_t concurrency = std::min<size_t>(
-          stripe_bytes.size(), ns3_spray_width());
+          stripe_bytes.size(),
+          switch_dlb_dynamic_chunks
+              ? switch_dlb_worker_count
+              : ns3_spray_width());
       Ns3DynamicChunkPlan plan;
       plan.flow = flow;
       plan.chunk_bytes = stripe_bytes;
       plan.concurrency = concurrency;
       plan.next_unassigned_chunk = concurrency;
       plan.work_stealing =
+          switch_dlb_dynamic_chunks ||
           AstraSim::IsNs3DisjointChunkPolicy(ns3_routing_policy());
       plan.dispatch_on_send =
-          plan.work_stealing && !plan.chunk_bytes.empty() &&
-          *std::max_element(
-              plan.chunk_bytes.begin(), plan.chunk_bytes.end()) <=
-              kNs3DynamicChunkSendPipelineMaxBytes;
+          switch_dlb_dynamic_chunks ||
+          (plan.work_stealing && !plan.chunk_bytes.empty() &&
+           *std::max_element(
+               plan.chunk_bytes.begin(), plan.chunk_bytes.end()) <=
+               kNs3DynamicChunkSendPipelineMaxBytes);
       ns3_dynamic_chunk_plans.emplace(plan_id, std::move(plan));
     }
     if (flow.leg_kind != PxnLegKind::Local &&
-        AstraSim::IsNs3DisjointChunkPolicy(ns3_routing_policy())) {
+        (switch_dlb_dynamic_chunks ||
+         AstraSim::IsNs3DisjointChunkPolicy(ns3_routing_policy()))) {
       #ifdef NS3_MTP
       MtpInterface::explicitCriticalSection cs;
       #endif
@@ -1707,13 +2097,20 @@ void SendFlowPhysical(int src, int dst, uint64_t maxPacketCount,
       #endif
     }
     const size_t concurrency = std::min<size_t>(
-        stripe_bytes.size(), ns3_spray_width());
+        stripe_bytes.size(),
+        switch_dlb_dynamic_chunks
+            ? switch_dlb_worker_count
+            : ns3_spray_width());
     for (size_t index = 0; index < concurrency; ++index) {
       ns3_launch_dynamic_chunk(plan_id, index, index);
     }
     return;
   }
 
+  // The next PXN leg carries the whole message, not one copy per incoming QP.
+  if (leg_kind == PxnLegKind::Local && stripe_bytes.size() > 1) {
+    flow.remaining_leg_stripes = std::make_shared<size_t>(stripe_bytes.size());
+  }
   for (size_t index = 0; index < stripe_bytes.size(); ++index) {
     ns3_launch_physical_subflow(
         flow,
@@ -1730,14 +2127,12 @@ void SendFlowPhysical(int src, int dst, uint64_t maxPacketCount,
 void SendFlow(int src, int dst, uint64_t maxPacketCount,
               void (*msg_handler)(void *fun_arg), void *fun_arg, int tag, AstraSim::sim_request *request) {
   bool cross_rail = ns3_needs_pxn(src, dst);
-  Ns3PxnPlan pxn_plan = ns3_build_pxn_plan(src, dst);
+  Ns3PxnPlan pxn_plan = ns3_build_pxn_plan(src, dst, maxPacketCount);
   bool use_pxn = pxn_plan.use_pxn;
-  if (cross_rail) {
-    if (use_pxn) {
-      ns3_pxn_split_count++;
-    } else {
-      ns3_pxn_direct_cross_rail_count++;
-    }
+  if (use_pxn) {
+    ns3_pxn_split_count++;
+  } else if (cross_rail) {
+    ns3_pxn_direct_cross_rail_count++;
   }
   if (use_pxn) {
     auto first_leg = pxn_plan.legs.front();
@@ -1978,6 +2373,12 @@ void qp_finish(FILE *fout, Ptr<RdmaQueuePair> q) {
       ns3_mark_subflow_receive_finished(flow_key);
     }
     if (has_pxn_ctx && pxn_ctx.kind == PxnLegKind::Local) {
+      if (pxn_ctx.remaining_leg_stripes && --*pxn_ctx.remaining_leg_stripes != 0) {
+        #ifdef NS3_MTP
+        cs.ExitSection();
+        #endif
+        return;
+      }
       if (pxn_ctx.next_leg_index >= pxn_ctx.legs.size()) {
         NcclLog->writeLog(NcclLogLevel::ERROR,
             "PXN local leg completed but no next leg exists, original src %d dst %d",

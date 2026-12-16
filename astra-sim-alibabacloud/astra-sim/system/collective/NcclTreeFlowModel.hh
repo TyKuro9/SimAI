@@ -28,6 +28,7 @@
 #include <map>
 #include <sstream>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #include<condition_variable>
 #include "Algorithm.hh"
@@ -50,6 +51,7 @@ class NcclTreeFlowModel : public Algorithm {
   std::atomic<int> recv_packets;
 #ifdef NS3_MTP
   std::set<std::tuple<int, int, int>> posted_receive_tags;
+  std::unordered_map<uint64_t, int> receive_tag_by_flow_prev;
 #endif
   int parallel_reduce;
   std::map<std::pair<int, int>, std::list<MyPacket>> packets; 
@@ -107,6 +109,7 @@ class NcclTreeFlowModel : public Algorithm {
   std::vector<int> acceptable_flow_ids_for_channel(int channel_id) const;
   void insert_packets(int channel_id, int flow_id);
   void init_indegree_mapping();
+  void init_receive_tag_mapping();
   bool ready(int channel_id, int flow_id);
   bool recv_ready(int channel_id, int flow_id);
   bool init_recv_ready();

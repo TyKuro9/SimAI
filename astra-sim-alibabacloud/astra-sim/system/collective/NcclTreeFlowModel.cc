@@ -87,6 +87,43 @@ int ns3_treeflow_tag_id(int flow_id) {
   }
   return kTreeFlowNamespace | flow_id;
 }
+
+struct ReceiveTagSignature {
+  int channel_id;
+  int src;
+  int dest;
+  int chunk_id;
+  int chunk_count;
+  uint64_t flow_size;
+
+  bool operator==(const ReceiveTagSignature& other) const {
+    return channel_id == other.channel_id && src == other.src &&
+        dest == other.dest && chunk_id == other.chunk_id &&
+        chunk_count == other.chunk_count && flow_size == other.flow_size;
+  }
+};
+
+struct ReceiveTagSignatureHash {
+  std::size_t operator()(const ReceiveTagSignature& key) const noexcept {
+    std::size_t hash = 1469598103934665603ull;
+    auto mix = [&hash](uint64_t value) {
+      hash ^= static_cast<std::size_t>(value);
+      hash *= 1099511628211ull;
+    };
+    mix(static_cast<uint32_t>(key.channel_id));
+    mix(static_cast<uint32_t>(key.src));
+    mix(static_cast<uint32_t>(key.dest));
+    mix(static_cast<uint32_t>(key.chunk_id));
+    mix(static_cast<uint32_t>(key.chunk_count));
+    mix(key.flow_size);
+    return hash;
+  }
+};
+
+uint64_t receive_flow_prev_key(int flow_id, int recv_prev) {
+  return (static_cast<uint64_t>(static_cast<uint32_t>(flow_id)) << 32) |
+      static_cast<uint32_t>(recv_prev);
+}
 #endif
 
 #ifdef NS3_MTP
@@ -240,7 +277,7 @@ NcclTreeFlowModel::NcclTreeFlowModel(
     {
       MockNcclLog* NcclLog = MockNcclLog::getInstance();
     }
-    for(auto f : *ptr_flow_models) {
+    for (const auto& f : *ptr_flow_models) {
       if(f.second.dest == id) {
           this->free_packets[std::make_pair(f.second.channel_id,f.second.src)]++;
           this->_flow_models[f.first] = f.second;
@@ -268,6 +305,7 @@ NcclTreeFlowModel::NcclTreeFlowModel(
     assert(non_zero_latency_packets->find(channel_id) == non_zero_latency_packets->end());
     (*non_zero_latency_packets)[channel_id] = 0;
   }
+  init_receive_tag_mapping();
   init_indegree_mapping();
   switch (type) {
     case ComType::All_Reduce:
@@ -292,6 +330,50 @@ void NcclTreeFlowModel::init_indegree_mapping(){
     if(tree_it->second.src!=id) continue;
     indegree_mapping[tree_it->first.second] = tree_it->second.parent_flow_id.size();
   }
+}
+
+void NcclTreeFlowModel::init_receive_tag_mapping() {
+#ifdef NS3_MTP
+  std::unordered_map<
+      ReceiveTagSignature,
+      int,
+      ReceiveTagSignatureHash>
+      incoming_tags;
+  incoming_tags.reserve(_flow_models.size());
+  for (const auto& entry : _flow_models) {
+    const MockNccl::SingleFlow& candidate = entry.second;
+    if (candidate.dest != id) {
+      continue;
+    }
+    const ReceiveTagSignature signature{
+        candidate.channel_id, candidate.src, candidate.dest,
+        candidate.chunk_id, candidate.chunk_count, candidate.flow_size};
+    const auto inserted = incoming_tags.emplace(
+        signature, tag_id_for_flow(candidate, false));
+    if (!inserted.second) {
+      inserted.first->second = -1;
+    }
+  }
+
+  receive_tag_by_flow_prev.reserve(_flow_models.size());
+  for (const auto& entry : _flow_models) {
+    const MockNccl::SingleFlow& outgoing = entry.second;
+    if (outgoing.src != id) {
+      continue;
+    }
+    for (int recv_prev : outgoing.prev) {
+      const ReceiveTagSignature signature{
+          outgoing.channel_id, recv_prev, id, outgoing.chunk_id,
+          outgoing.chunk_count, outgoing.flow_size};
+      const auto matched_tag = incoming_tags.find(signature);
+      if (matched_tag != incoming_tags.end() && matched_tag->second >= 0) {
+        receive_tag_by_flow_prev.emplace(
+            receive_flow_prev_key(outgoing.flow_id, recv_prev),
+            matched_tag->second);
+      }
+    }
+  }
+#endif
 }
 
 int NcclTreeFlowModel::get_non_zero_latency_packets() {
@@ -323,23 +405,10 @@ int NcclTreeFlowModel::tag_id_for_receive_from(
   // Sending one ring step posts the receive for the sibling edge entering
   // this rank in the same step. The dependency parent belongs to the previous
   // step and therefore has a different logical-flow tag.
-  const MockNccl::SingleFlow* matched_flow = nullptr;
-  for (const auto& entry : _flow_models) {
-    const MockNccl::SingleFlow& candidate = entry.second;
-    if (candidate.channel_id == flow_model.channel_id &&
-        candidate.src == recv_prev && candidate.dest == id &&
-        candidate.chunk_id == flow_model.chunk_id &&
-        candidate.chunk_count == flow_model.chunk_count &&
-        candidate.flow_size == flow_model.flow_size) {
-      if (matched_flow != nullptr) {
-        matched_flow = nullptr;
-        break;
-      }
-      matched_flow = &candidate;
-    }
-  }
-  if (matched_flow != nullptr) {
-    return tag_id_for_flow(*matched_flow, false);
+  const auto matched_tag = receive_tag_by_flow_prev.find(
+      receive_flow_prev_key(flow_model.flow_id, recv_prev));
+  if (matched_tag != receive_tag_by_flow_prev.end()) {
+    return matched_tag->second;
   }
 #else
   (void)recv_prev;
@@ -527,7 +596,7 @@ void NcclTreeFlowModel::run(EventType event, CallData* data) {
   } else if (event == EventType::StreamInit) {
     #ifdef PHY_MTP
     MPI_Barrier(MPI_COMM_WORLD);
-    for(auto single_flow: _flow_models){
+    for (const auto& single_flow : _flow_models) {
       if((single_flow.second.src==id||single_flow.second.dest==id)){
         #ifdef PHY_RDMA
         flow_rdma.ibv_create_peer_qp(id,single_flow.second.channel_id,single_flow.second.src,single_flow.second.dest,single_flow.second.chunk_count + 1 ,single_flow.second.chunk_id,single_flow.second.flow_size);
@@ -545,9 +614,10 @@ void NcclTreeFlowModel::run(EventType event, CallData* data) {
       init_recv_ready();
       #endif
       for(int j = 0; j < m_channels; j ++) {
-        for(const auto flow_model : _flow_models) {
+        for (const auto& flow_model : _flow_models) {
           if(flow_model.second.src!=id)continue;
-          std::vector<int> parent_list = flow_model.second.parent_flow_id;
+          const std::vector<int>& parent_list =
+              flow_model.second.parent_flow_id;
           if((parent_list.size() == 0 ) && flow_model.second.channel_id == j ) {
             #ifdef PHY_MTP
             if(flow_model.second.chunk_id == 0){
@@ -615,7 +685,7 @@ void NcclTreeFlowModel::run(EventType event, CallData* data) {
 
 bool NcclTreeFlowModel::init_recv_ready() {
   std::map<std::pair<int,std::vector<int>>,std::vector<int>> recv_ready_flows;
-  for(auto flow : _flow_models){
+  for (const auto& flow : _flow_models) {
     if(flow.second.src!=id)  continue;
     if(flow.second.chunk_id!=0 && flow.second.conn_type != "PXN_REMOTE")continue; 
     if (flow.second.parent_flow_id.size() == 0)
@@ -625,7 +695,7 @@ bool NcclTreeFlowModel::init_recv_ready() {
     if (recv_ready_flows.count(cur) == 0) {
       recv_ready_flows[cur] = {flow.second.flow_id};
     } else {
-      std::vector<int> flow_ids = recv_ready_flows[cur];
+      const std::vector<int>& flow_ids = recv_ready_flows[cur];
       bool flag = true;
       for (int flow_id : flow_ids) {
         auto old_flow_it =
@@ -633,7 +703,7 @@ bool NcclTreeFlowModel::init_recv_ready() {
         if (old_flow_it == _flow_models.end()) {
           continue;
         }
-        MockNccl::SingleFlow old_flow = old_flow_it->second;
+        const MockNccl::SingleFlow& old_flow = old_flow_it->second;
         if (old_flow.parent_flow_id == flow.second.parent_flow_id) {
           flag = false;
           break;

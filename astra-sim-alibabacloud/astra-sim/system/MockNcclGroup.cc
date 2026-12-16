@@ -13,6 +13,7 @@
 *limitations under the License.
 */
 #include "MockNcclGroup.h"
+#include "astra-sim/workload/PipelinePlan.hh"
 #include "MockNcclChannel.h"
 #include<vector>
 #include<map>
@@ -20,10 +21,403 @@
 #include <queue>
 #include <cmath>
 #include <algorithm>
+#include <cstring>
+#include <sstream>
 #include "astra-sim/system/MockNcclLog.h"
 using namespace std;
 namespace MockNccl {
-  MockNcclGroup::MockNcclGroup(int _ngpus,int _gpus_per_nodes,int _TP_size,int _DP_size,int _PP_size,int _EP_size,int _DP_EP_size,std::vector<int>_NVSwitch,GPUType _gpu_type):g_flow_id(0),gpu_type(_gpu_type){
+  namespace {
+  bool flow_model_pxn_enabled() {
+    const char* explicit_value = std::getenv("AS_NCCL_FLOW_PXN_ENABLE");
+    if (explicit_value != nullptr) {
+      return strcmp(explicit_value, "1") == 0;
+    }
+#ifdef NS3_MTP
+    // The ns-3 frontend decomposes PXN at route time. Expanding it here too
+    // creates a proxy DAG whose receive can wait on the child it should unlock.
+    return false;
+#else
+    const char* pxn_value = std::getenv("AS_PXN_ENABLE");
+    return pxn_value != nullptr && strcmp(pxn_value, "1") == 0;
+#endif
+  }
+
+  std::vector<std::vector<int>> configured_dp_ring_permutations(int nranks) {
+    const char* value = std::getenv("AS_NCCL_DP_RING_PERMUTATIONS");
+    if (value == nullptr || *value == '\0') {
+      return {};
+    }
+
+    std::vector<std::vector<int>> permutations;
+    std::stringstream channels(value);
+    std::string channel;
+    while (std::getline(channels, channel, ';')) {
+      std::vector<int> permutation;
+      std::set<int> seen;
+      std::stringstream positions(channel);
+      std::string position;
+      while (std::getline(positions, position, ',')) {
+        try {
+          size_t parsed = 0;
+          int index = std::stoi(position, &parsed);
+          if (parsed != position.size() || index < 0 || index >= nranks ||
+              !seen.insert(index).second) {
+            return {};
+          }
+          permutation.push_back(index);
+        } catch (const std::exception&) {
+          return {};
+        }
+      }
+      if (static_cast<int>(permutation.size()) != nranks) {
+        return {};
+      }
+      permutations.push_back(std::move(permutation));
+    }
+    return permutations;
+  }
+
+  int configured_ag_pipeline_chunks() {
+    const char* value = std::getenv("AS_NCCL_AG_PIPELINE_CHUNKS");
+    if (value == nullptr || *value == '\0') {
+      return 1;
+    }
+    try {
+      size_t parsed = 0;
+      int chunks = std::stoi(value, &parsed);
+      return parsed == std::strlen(value) && chunks > 0
+          ? std::min(chunks, 64)
+          : 1;
+    } catch (const std::exception&) {
+      return 1;
+    }
+  }
+
+  bool configured_ag_hierarchical_2d() {
+    const char* value = std::getenv("AS_NCCL_AG_HIERARCHICAL_2D");
+    if (value == nullptr || *value == '\0') {
+      return false;
+    }
+    return std::strcmp(value, "1") == 0 ||
+        std::strcmp(value, "true") == 0 ||
+        std::strcmp(value, "TRUE") == 0 ||
+        std::strcmp(value, "on") == 0 ||
+        std::strcmp(value, "ON") == 0;
+  }
+
+  bool configured_ag_hierarchical_2d_global_first() {
+    const char* value = std::getenv("AS_NCCL_AG_HIERARCHICAL_2D_ORDER");
+    return value != nullptr && std::strcmp(value, "global-first") == 0;
+  }
+
+  bool configured_ag_hierarchical_2d_recursive_doubling() {
+    const char* value = std::getenv(
+        "AS_NCCL_AG_HIERARCHICAL_2D_GLOBAL_ALGORITHM");
+    return value != nullptr && std::strcmp(value, "recursive-doubling") == 0;
+  }
+
+  std::map<int,std::shared_ptr<FlowModels>>
+  generate_hierarchical_2d_allgather(
+      const GroupInfo& group,
+      uint64_t rank_chunk_size,
+      int* next_flow_id) {
+    constexpr int kLanes = 2;
+    const int module_count = group.nRanks / kLanes;
+    const int chunk_count = module_count;
+    FlowModels result;
+    std::vector<std::vector<int>> local_incoming(
+        module_count, std::vector<int>(kLanes, -1));
+
+    // Stage 1: each rank obtains the other rank's chunk in its local module.
+    for (int module = 0; module < module_count; ++module) {
+      for (int target_lane = 0; target_lane < kLanes; ++target_lane) {
+        const int source_lane = 1 - target_lane;
+        const int src = group.Ranks[module * kLanes + source_lane];
+        const int dst = group.Ranks[module * kLanes + target_lane];
+        const int flow_id = (*next_flow_id)++;
+        result[std::make_pair(0, flow_id)] = SingleFlow(
+            flow_id,
+            src,
+            dst,
+            rank_chunk_size,
+            {dst},
+            {},
+            {},
+            0,
+            0,
+            chunk_count,
+            "RING");
+        local_incoming[module][target_lane] = flow_id;
+      }
+    }
+
+    // Stage 2: the two rank positions form independent 16-module rings. Each
+    // transfer carries the two chunks aggregated by stage 1, preserving the
+    // byte volume of the original 32-rank ring without splitting either chunk.
+    const uint64_t module_chunk_size = rank_chunk_size * kLanes;
+    for (int lane = 0; lane < kLanes; ++lane) {
+      std::vector<int> parent_for_module(module_count, -1);
+      for (int module = 0; module < module_count; ++module) {
+        parent_for_module[module] = local_incoming[module][lane];
+      }
+      for (int step = 1; step < module_count; ++step) {
+        std::vector<int> next_parent_for_module(module_count, -1);
+        for (int module = 0; module < module_count; ++module) {
+          const int next_module = (module + 1) % module_count;
+          const int src = group.Ranks[module * kLanes + lane];
+          const int dst = group.Ranks[next_module * kLanes + lane];
+          const int parent_flow_id = parent_for_module[module];
+          auto parent = result.find(std::make_pair(0, parent_flow_id));
+          if (parent == result.end()) {
+            return {};
+          }
+          const int flow_id = (*next_flow_id)++;
+          parent->second.child_flow_id.push_back(flow_id);
+          const int previous_module =
+              (module + module_count - 1) % module_count;
+          const int incoming_src =
+              group.Ranks[previous_module * kLanes + lane];
+          result[std::make_pair(0, flow_id)] = SingleFlow(
+              flow_id,
+              src,
+              dst,
+              module_chunk_size,
+              {incoming_src},
+              {parent_flow_id},
+              {},
+              0,
+              step,
+              chunk_count,
+              "RING");
+          next_parent_for_module[next_module] = flow_id;
+        }
+        parent_for_module = std::move(next_parent_for_module);
+      }
+    }
+
+    std::map<int,FlowModels> rank_to_flows;
+    std::map<int,std::shared_ptr<FlowModels>> rank_to_flow_models;
+    for (const auto& entry : result) {
+      const SingleFlow& flow = entry.second;
+      rank_to_flows[flow.src][entry.first] = flow;
+      rank_to_flows[flow.dest][entry.first] = flow;
+    }
+    for (auto& entry : rank_to_flows) {
+      rank_to_flow_models[entry.first] =
+          std::make_shared<FlowModels>(std::move(entry.second));
+    }
+    return rank_to_flow_models;
+  }
+
+  std::map<int,std::shared_ptr<FlowModels>>
+  generate_hierarchical_2d_recursive_doubling_allgather(
+      const GroupInfo& group,
+      uint64_t rank_chunk_size,
+      int* next_flow_id) {
+    constexpr int kLanes = 2;
+    const int module_count = group.nRanks / kLanes;
+    if (group.nRanks % kLanes != 0 || module_count <= 0 ||
+        (module_count & (module_count - 1)) != 0) {
+      return {};
+    }
+    int global_rounds = 0;
+    for (int stride = 1; stride < module_count; stride <<= 1) {
+      ++global_rounds;
+    }
+    const int chunk_count = global_rounds + 1;
+    FlowModels result;
+    std::vector<std::vector<int>> parent_for_module(
+        module_count, std::vector<int>(kLanes, -1));
+
+    for (int module = 0; module < module_count; ++module) {
+      for (int target_lane = 0; target_lane < kLanes; ++target_lane) {
+        const int source_lane = 1 - target_lane;
+        const int src = group.Ranks[module * kLanes + source_lane];
+        const int dst = group.Ranks[module * kLanes + target_lane];
+        const int flow_id = (*next_flow_id)++;
+        result[std::make_pair(0, flow_id)] = SingleFlow(
+            flow_id,
+            src,
+            dst,
+            rank_chunk_size,
+            {dst},
+            {},
+            {},
+            0,
+            0,
+            chunk_count,
+            "RING");
+        parent_for_module[module][target_lane] = flow_id;
+      }
+    }
+
+    const uint64_t module_chunk_size = rank_chunk_size * kLanes;
+    int round = 0;
+    for (int stride = 1; stride < module_count; stride <<= 1, ++round) {
+      std::vector<std::vector<int>> next_parent_for_module(
+          module_count, std::vector<int>(kLanes, -1));
+      for (int lane = 0; lane < kLanes; ++lane) {
+        for (int module = 0; module < module_count; ++module) {
+          const int partner_module = module ^ stride;
+          const int src = group.Ranks[module * kLanes + lane];
+          const int dst = group.Ranks[partner_module * kLanes + lane];
+          const int parent_flow_id = parent_for_module[module][lane];
+          auto parent = result.find(std::make_pair(0, parent_flow_id));
+          if (parent == result.end()) {
+            return {};
+          }
+          const int flow_id = (*next_flow_id)++;
+          parent->second.child_flow_id.push_back(flow_id);
+          result[std::make_pair(0, flow_id)] = SingleFlow(
+              flow_id,
+              src,
+              dst,
+              module_chunk_size * static_cast<uint64_t>(stride),
+              {dst},
+              {parent_flow_id},
+              {},
+              0,
+              round + 1,
+              chunk_count,
+              "RING");
+          next_parent_for_module[partner_module][lane] = flow_id;
+        }
+      }
+      parent_for_module = std::move(next_parent_for_module);
+    }
+
+    std::map<int,FlowModels> rank_to_flows;
+    std::map<int,std::shared_ptr<FlowModels>> rank_to_flow_models;
+    for (const auto& entry : result) {
+      const SingleFlow& flow = entry.second;
+      rank_to_flows[flow.src][entry.first] = flow;
+      rank_to_flows[flow.dest][entry.first] = flow;
+    }
+    for (auto& entry : rank_to_flows) {
+      rank_to_flow_models[entry.first] =
+          std::make_shared<FlowModels>(std::move(entry.second));
+    }
+    return rank_to_flow_models;
+  }
+
+  std::map<int,std::shared_ptr<FlowModels>>
+  generate_hierarchical_2d_global_first_allgather(
+      const GroupInfo& group,
+      uint64_t rank_chunk_size,
+      int* next_flow_id) {
+    constexpr int kLanes = 2;
+    const int module_count = group.nRanks / kLanes;
+    const int chunk_count = module_count;
+    FlowModels result;
+    std::vector<std::vector<int>> final_global_incoming(
+        module_count, std::vector<int>(kLanes, -1));
+
+    // Stage 1: each rank position gathers its 16 rank-sized chunks globally.
+    for (int lane = 0; lane < kLanes; ++lane) {
+      std::vector<int> parent_for_module(module_count, -1);
+      for (int step = 0; step < module_count - 1; ++step) {
+        std::vector<int> next_parent_for_module(module_count, -1);
+        for (int module = 0; module < module_count; ++module) {
+          const int next_module = (module + 1) % module_count;
+          const int previous_module =
+              (module + module_count - 1) % module_count;
+          const int src = group.Ranks[module * kLanes + lane];
+          const int dst = group.Ranks[next_module * kLanes + lane];
+          const int incoming_src =
+              group.Ranks[previous_module * kLanes + lane];
+          const int parent_flow_id = parent_for_module[module];
+          std::vector<int> parents;
+          if (parent_flow_id >= 0) {
+            auto parent = result.find(std::make_pair(0, parent_flow_id));
+            if (parent == result.end()) {
+              return {};
+            }
+            parents.push_back(parent_flow_id);
+          }
+          const int flow_id = (*next_flow_id)++;
+          if (parent_flow_id >= 0) {
+            result[std::make_pair(0, parent_flow_id)]
+                .child_flow_id.push_back(flow_id);
+          }
+          result[std::make_pair(0, flow_id)] = SingleFlow(
+              flow_id,
+              src,
+              dst,
+              rank_chunk_size,
+              {incoming_src},
+              parents,
+              {},
+              0,
+              step,
+              chunk_count,
+              "RING");
+          next_parent_for_module[next_module] = flow_id;
+        }
+        parent_for_module = std::move(next_parent_for_module);
+      }
+      for (int module = 0; module < module_count; ++module) {
+        final_global_incoming[module][lane] = parent_for_module[module];
+      }
+    }
+
+    // Stage 2: exchange the two 32 MiB lane aggregates inside each module.
+    const uint64_t lane_aggregate_size = rank_chunk_size * module_count;
+    for (int module = 0; module < module_count; ++module) {
+      for (int target_lane = 0; target_lane < kLanes; ++target_lane) {
+        const int source_lane = 1 - target_lane;
+        const int src = group.Ranks[module * kLanes + source_lane];
+        const int dst = group.Ranks[module * kLanes + target_lane];
+        const int parent_flow_id =
+            final_global_incoming[module][source_lane];
+        auto parent = result.find(std::make_pair(0, parent_flow_id));
+        if (parent == result.end()) {
+          return {};
+        }
+        const int flow_id = (*next_flow_id)++;
+        parent->second.child_flow_id.push_back(flow_id);
+        result[std::make_pair(0, flow_id)] = SingleFlow(
+            flow_id,
+            src,
+            dst,
+            lane_aggregate_size,
+            {dst},
+            {parent_flow_id},
+            {},
+            0,
+            module_count - 1,
+            chunk_count,
+            "RING");
+      }
+    }
+
+    std::map<int,FlowModels> rank_to_flows;
+    std::map<int,std::shared_ptr<FlowModels>> rank_to_flow_models;
+    for (const auto& entry : result) {
+      const SingleFlow& flow = entry.second;
+      rank_to_flows[flow.src][entry.first] = flow;
+      rank_to_flows[flow.dest][entry.first] = flow;
+    }
+    for (auto& entry : rank_to_flows) {
+      rank_to_flow_models[entry.first] =
+          std::make_shared<FlowModels>(std::move(entry.second));
+    }
+    return rank_to_flow_models;
+  }
+  }  // namespace
+
+  MockNcclGroup::MockNcclGroup(
+      int _ngpus,
+      int _gpus_per_nodes,
+      int _TP_size,
+      int _DP_size,
+      int _PP_size,
+      int _EP_size,
+      int _DP_EP_size,
+      bool _independent_expert_parallel,
+      std::vector<int> _NVSwitch,
+      GPUType _gpu_type,
+      bool _stage_local_pipeline)
+      : g_flow_id(0), gpu_type(_gpu_type) {
     /*init groups
     */
     MockNcclLog *NcclLog = MockNcclLog::getInstance();
@@ -39,7 +433,11 @@ namespace MockNccl {
     int PP_nums = _ngpus/_PP_size;
     int EP_nums = _ngpus/_EP_size;
     int DP_EP_nums = _ngpus/_DP_EP_size;
-    if (TP_nums <= 0 || DP_nums <= 0 || PP_nums <= 0 || EP_nums <= 0 || DP_EP_nums <= 0 || (_TP_size * _DP_size * _PP_size != _ngpus) || (_EP_size * _DP_EP_size != _DP_size)){
+    const int expert_mesh_size = _independent_expert_parallel
+        ? (_stage_local_pipeline ? _ngpus / _PP_size : _ngpus) : _DP_size;
+    if (TP_nums <= 0 || DP_nums <= 0 || PP_nums <= 0 || EP_nums <= 0 ||
+        DP_EP_nums <= 0 || (_TP_size * _DP_size * _PP_size != _ngpus) ||
+        (_EP_size * _DP_EP_size != expert_mesh_size)) {
       NcclLog->writeLog(NcclLogLevel::ERROR,"The group division method is incorrect.");
       return;
     }
@@ -101,7 +499,7 @@ namespace MockNccl {
         AllTPGroups[it->second.group_index]=it->second;
       }
     }
-    if(_EP_size>1){
+    if (_EP_size > 1 && !_independent_expert_parallel && !_stage_local_pipeline) {
       int TP_idx=0;
       std::set<int> EPnodes;
       for (int i = 0; i < TP_nums / _EP_size; i++){
@@ -127,7 +525,7 @@ namespace MockNccl {
       }
     }
     //init EP_DP
-    if (_DP_EP_size > 1){
+    if (_DP_EP_size > 1 && !_independent_expert_parallel && !_stage_local_pipeline) {
       std::set<int> DP_EP_nodes;
       int dp_ep_block_size = _DP_EP_size * _EP_size;
       for (int i = 0; i < TP_nums / dp_ep_block_size; i++){
@@ -153,6 +551,112 @@ namespace MockNccl {
             AllGroups[all_group_idx] = GroupInfo(all_group_idx, DP_EP, DP_EP_nodes.size(), _DP_EP_size, ranks, NVSwitchs);
             all_group_idx++;
           }
+        }
+      }
+    }
+    if (_independent_expert_parallel && !_stage_local_pipeline) {
+      // Dense TP/DP and MoE EP/DP_EP are separate process meshes. Keep the
+      // rank order rail-aligned by walking the same offset across TP groups
+      // before moving to the next TP offset.
+      std::vector<int> expert_rank_order;
+      expert_rank_order.reserve(_ngpus);
+      for (int tp_rank = 0; tp_rank < _TP_size; ++tp_rank) {
+        for (int tp_group = 0; tp_group < TP_nums; ++tp_group) {
+          expert_rank_order.push_back(tp_group * _TP_size + tp_rank);
+        }
+      }
+
+      std::set<int> group_nodes;
+      for (int group_start = 0; group_start < _ngpus;
+           group_start += _EP_size) {
+        ranks.clear();
+        group_nodes.clear();
+        for (int offset = 0; offset < _EP_size; ++offset) {
+          int rank = expert_rank_order[group_start + offset];
+          ranks.push_back(rank);
+          GroupIndex[std::make_pair(rank, EP)] = all_group_idx;
+          group_nodes.insert(rank / _gpus_per_nodes);
+        }
+        // Ring helpers expect ranks from the same node to be contiguous.
+        std::sort(ranks.begin(), ranks.end());
+        NVSwitchs.clear();
+        for (int node_idx : group_nodes) {
+          NVSwitchs.push_back(_NVSwitch[node_idx]);
+          GroupIndex[std::make_pair(_NVSwitch[node_idx], EP)] = all_group_idx;
+        }
+        AllGroups[all_group_idx] = GroupInfo(
+            all_group_idx,
+            EP,
+            group_nodes.size(),
+            _EP_size,
+            ranks,
+            NVSwitchs);
+        all_group_idx++;
+      }
+
+      if (_DP_EP_size > 1) {
+        for (int expert_offset = 0; expert_offset < _EP_size;
+             ++expert_offset) {
+          ranks.clear();
+          group_nodes.clear();
+          for (int replica = 0; replica < _DP_EP_size; ++replica) {
+            int rank = expert_rank_order[replica * _EP_size + expert_offset];
+            ranks.push_back(rank);
+            GroupIndex[std::make_pair(rank, DP_EP)] = all_group_idx;
+            group_nodes.insert(rank / _gpus_per_nodes);
+          }
+          std::sort(ranks.begin(), ranks.end());
+          NVSwitchs.clear();
+          for (int node_idx : group_nodes) {
+            NVSwitchs.push_back(_NVSwitch[node_idx]);
+            GroupIndex[std::make_pair(_NVSwitch[node_idx], DP_EP)] =
+                all_group_idx;
+          }
+          AllGroups[all_group_idx] = GroupInfo(
+              all_group_idx,
+              DP_EP,
+              group_nodes.size(),
+              _DP_EP_size,
+              ranks,
+              NVSwitchs);
+          all_group_idx++;
+        }
+      }
+      NcclLog->writeLog(
+          NcclLogLevel::INFO,
+          "Independent MoE mesh initialized: EP=%d, DP_EP=%d, GPUs=%d.",
+          _EP_size,
+          _DP_EP_size,
+          _ngpus);
+    }
+    if (_stage_local_pipeline) {
+      auto add_group = [&](GroupType type, std::vector<int> members) {
+        if (members.size() <= 1) return;
+        std::sort(members.begin(), members.end());
+        std::set<int> nodes;
+        for (int rank : members) {
+          GroupIndex[std::make_pair(rank, type)] = all_group_idx;
+          nodes.insert(rank / _gpus_per_nodes);
+        }
+        std::vector<int> switches;
+        for (int node : nodes) {
+          switches.push_back(_NVSwitch[node]);
+          if (type != PP) GroupIndex[std::make_pair(_NVSwitch[node], type)] = all_group_idx;
+        }
+        AllGroups[all_group_idx] = GroupInfo(all_group_idx, type, nodes.size(),
+                                            members.size(), members, switches);
+        ++all_group_idx;
+      };
+      const auto expert_groups = AstraSim::pipeline_expert_groups(
+          _ngpus, _TP_size, _PP_size, _EP_size);
+      for (const auto& members : expert_groups.expert) add_group(EP, members);
+      for (const auto& members : expert_groups.expert_data) add_group(DP_EP, members);
+      for (int replica = 0; replica < _DP_size; ++replica) {
+        for (int tensor = 0; tensor < _TP_size; ++tensor) {
+          std::vector<int> members;
+          for (int stage = 0; stage < _PP_size; ++stage)
+            members.push_back(replica * _PP_size * _TP_size + stage * _TP_size + tensor);
+          add_group(PP, members);
         }
       }
     }
@@ -248,6 +752,29 @@ namespace MockNccl {
     gp_info = AllGroups[GroupIndex[std::make_pair(rank,type)]];
     nNodes = gp_info.nNodes;
     nlocalRanks = gp_info.nRanks/nNodes;
+
+    if (type == MockNccl::GroupType::DP) {
+      const auto permutations =
+          configured_dp_ring_permutations(gp_info.nRanks);
+      if (!permutations.empty() && gp_info.nNodes == gp_info.nRanks) {
+        for (size_t channel_id = 0; channel_id < permutations.size();
+             ++channel_id) {
+          const auto& permutation = permutations[channel_id];
+          for (size_t position = 0; position < permutation.size(); ++position) {
+            int current = gp_info.Ranks[permutation[position]];
+            int prev = gp_info.Ranks[permutation[
+                (position + permutation.size() - 1) % permutation.size()]];
+            int next = gp_info.Ranks[permutation[
+                (position + 1) % permutation.size()]];
+            ringchannels[static_cast<int>(channel_id)][current] = {
+                prev, next, current, current};
+          }
+        }
+        Allringchannels[gp_idx] = ringchannels;
+        return ringchannels;
+      }
+    }
+
     localrings = gen_local_ring(rank,type);
 
     delta = nNodes > 1 ? gp_info.Ranks[nlocalRanks]-gp_info.Ranks[0] : 0;
@@ -358,8 +885,6 @@ namespace MockNccl {
   }
 
   std::map<int,std::shared_ptr<FlowModels>> MockNcclGroup::genAlltoAllFlowModels(GroupType type, int rank, uint64_t data_size){
-    FlowModels result = {};
-    std::map<int,FlowModels>rank2flowmodels;
     std::map<int,std::shared_ptr<FlowModels>>rank2pflowmodels;
     SingleFlow tmp_result;
     uint64_t chunksize;
@@ -383,27 +908,32 @@ namespace MockNccl {
     chunkcount = nranks - 1;
     chunksize = data_size / nranks;
     data_size = data_size / nranks;
+    for (int group_rank : gp_info.Ranks) {
+      rank2pflowmodels[group_rank] = std::make_shared<FlowModels>();
+    }
     for (int i = 0; i < gp_info.Ranks.size(); i++) {
-      std::vector<int> prev;
-      for(int j = 0;j<gp_info.Ranks.size();j++) {
-        if(i == j) continue;
-        else prev.push_back(gp_info.Ranks[j]);  
-      }
       for(int j=0;j<gp_info.Ranks.size();j++){
         if(i == j ) continue;
-        tmp_result = SingleFlow(g_flow_id,gp_info.Ranks[i],gp_info.Ranks[j],chunksize,prev,{},{},0,0,1,"RING");
-        result[std::make_pair(0, g_flow_id)] = tmp_result;
+        // Each all-to-all send i->j only needs to post the matching receive
+        // j->i. Carrying every peer on every QP is redundant and makes model
+        // initialization cubic in the group size.
+        tmp_result = SingleFlow(
+            g_flow_id,
+            gp_info.Ranks[i],
+            gp_info.Ranks[j],
+            chunksize,
+            std::vector<int>{gp_info.Ranks[j]},
+            {},
+            {},
+            0,
+            0,
+            1,
+            "RING");
+        const auto flow_key = std::make_pair(0, g_flow_id);
+        (*rank2pflowmodels[tmp_result.src])[flow_key] = tmp_result;
+        (*rank2pflowmodels[tmp_result.dest])[flow_key] = tmp_result;
         g_flow_id++;
       }
-    }
-    for(auto flow_models_it = result.begin();flow_models_it!=result.end();flow_models_it++){
-      int src = flow_models_it->second.src;
-      int dst = flow_models_it->second.dest;
-      rank2flowmodels[src][std::make_pair(flow_models_it->first.first,flow_models_it->first.second)]=flow_models_it->second;
-      rank2flowmodels[dst][std::make_pair(flow_models_it->first.first,flow_models_it->first.second)]=flow_models_it->second;
-    }
-    for(auto it = rank2flowmodels.begin();it!=rank2flowmodels.end();it++){
-      rank2pflowmodels[it->first] = std::make_shared<FlowModels>(it->second);
     }
     return rank2pflowmodels;
   }
@@ -435,13 +965,7 @@ namespace MockNccl {
       ringchannels = Allringchannels[gp_idx];
       gp_info = AllGroups[gp_idx];
     }
-    bool PXN_ENABLE = false;
-    const char* PXN_ENV = std::getenv("AS_PXN_ENABLE");
-    if (PXN_ENV && strcmp(PXN_ENV, "1") == 0) {
-      PXN_ENABLE = true;
-    } else {
-      PXN_ENABLE = false;
-    }
+    const bool PXN_ENABLE = flow_model_pxn_enabled();
     nranks = gp_info.nRanks;
     chunkcount = nranks - 1;
     chunksize = data_size / nranks / ringchannels.size();
@@ -1095,13 +1619,7 @@ namespace MockNccl {
       gp_info = AllGroups[gp_idx];
     }
     nranks = gp_info.nRanks;
-    bool PXN_ENABLE = false;
-    const char* PXN_ENV = std::getenv("AS_PXN_ENABLE");
-    if (PXN_ENV && strcmp(PXN_ENV, "1") == 0) {
-      PXN_ENABLE = true;
-    } else {
-      PXN_ENABLE = false;
-    }
+    const bool PXN_ENABLE = flow_model_pxn_enabled();
     chunksize = data_size / nranks / ringchannels.size();
     data_size = data_size / nranks / ringchannels.size();
     int chunkcout = 2*(gp_info.nRanks-1);
@@ -1485,16 +2003,31 @@ namespace MockNccl {
     }
 
     nranks = gp_info.nRanks;
-    chunkcount = gp_info.nRanks-1;
-    chunksize = data_size / nranks / ringchannels.size();
     data_size = data_size / nranks / ringchannels.size();
-    bool PXN_ENABLE = false;
-    const char* PXN_ENV = std::getenv("AS_PXN_ENABLE");
-    if (PXN_ENV && strcmp(PXN_ENV, "1") == 0) {
-      PXN_ENABLE = true;
-    } else {
-      PXN_ENABLE = false;
+    if (configured_ag_hierarchical_2d() &&
+        type == GroupType::DP && nranks == 32 &&
+        gp_info.nNodes == gp_info.nRanks && ringchannels.size() == 1 &&
+        configured_ag_pipeline_chunks() == 1) {
+      if (configured_ag_hierarchical_2d_recursive_doubling()) {
+        return generate_hierarchical_2d_recursive_doubling_allgather(
+            gp_info, data_size, &g_flow_id);
+      }
+      return configured_ag_hierarchical_2d_global_first()
+          ? generate_hierarchical_2d_global_first_allgather(
+                gp_info, data_size, &g_flow_id)
+          : generate_hierarchical_2d_allgather(
+                gp_info, data_size, &g_flow_id);
     }
+    const uint64_t requested_pipeline_chunks =
+        static_cast<uint64_t>(configured_ag_pipeline_chunks());
+    chunksize = std::max<uint64_t>(
+        1, (data_size + requested_pipeline_chunks - 1) /
+            requested_pipeline_chunks);
+    const uint64_t pipeline_chunks =
+        (data_size + chunksize - 1) / chunksize;
+    chunkcount = static_cast<int>(
+        pipeline_chunks * static_cast<uint64_t>(gp_info.nRanks - 1));
+    const bool PXN_ENABLE = flow_model_pxn_enabled();
     for(auto it = ringchannels.begin(); it !=ringchannels.end(); it++) {
       auto ring = it->second;
       auto ring_id = it->first;
@@ -1528,7 +2061,7 @@ namespace MockNccl {
                 g_flow_id,
                 rank_it->first,
                 rank_it->second[2],
-                data_size,
+                real_chunksize,
                 prevranks,
                 {},
                 {g_flow_id + 1},
@@ -1546,7 +2079,7 @@ namespace MockNccl {
                 g_flow_id,
                 rank_it->second[2],
                 rank_it->second[1],
-                data_size,
+                real_chunksize,
                 prevranks,
                 {g_flow_id - 1},
                 {},
@@ -1569,7 +2102,7 @@ namespace MockNccl {
                 g_flow_id,
                 rank_it->first,
                 rank_it->second[1],
-                data_size,
+                real_chunksize,
                 prevranks,
                 {},
                 {},
@@ -1589,7 +2122,7 @@ namespace MockNccl {
                 g_flow_id,
                 rank_it->first,
                 rank_it->second[1],
-                data_size,
+                real_chunksize,
                 prevranks,
                 {},
                 {},
@@ -1634,7 +2167,7 @@ namespace MockNccl {
                   g_flow_id,
                   rank_it->first,
                   rank_it->second[2],
-                  data_size,
+                  real_chunksize,
                   prevranks,
                   {partner_flow_id},
                   {g_flow_id + 1},
@@ -1655,7 +2188,7 @@ namespace MockNccl {
                   g_flow_id,
                   rank_it->second[2],
                   rank_it->second[1],
-                  data_size,
+                  real_chunksize,
                   prevranks,
                   {g_flow_id - 1},
                   {},
@@ -1678,7 +2211,7 @@ namespace MockNccl {
                   g_flow_id,
                   rank_it->first,
                   rank_it->second[1],
-                  data_size,
+                  real_chunksize,
                   prevranks,
                   {partner_flow_id},
                   {},
@@ -1701,7 +2234,7 @@ namespace MockNccl {
                   g_flow_id,
                   rank_it->first,
                   rank_it->second[1],
-                  data_size,
+                  real_chunksize,
                   prevranks,
                   {partner_flow_id},
                   {},

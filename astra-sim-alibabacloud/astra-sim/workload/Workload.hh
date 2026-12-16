@@ -16,6 +16,7 @@ LICENSE file in the root directory of this source tree.
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <tuple>
 #include "astra-sim/system/Callable.hh"
 
@@ -25,6 +26,7 @@ class Sys;
 class Callable;
 class Layer;
 class CSVWriter;
+class Pipeline;
 } // namespace AstraSim
 
 #include "astra-sim/system/AstraSimDataAPI.hh"
@@ -73,6 +75,10 @@ class Workload : Callable {
   int DLRM_LAST_BOTTOM_LAYER;
   int pass_counter;
   int pending_collectives;
+  // A Workload instance represents one rank, so a group type identifies the
+  // communicator used by that rank (TP, DP, EP, or DP_EP).
+  std::set<int> active_communicators;
+  std::set<int> waiting_communicators;
   int model_parallel_npu_group;   // TP Size
   int expert_parallel_npu_group;  //Ep Size
   int pipeline_model_parallelism; //PP Size
@@ -80,6 +86,7 @@ class Workload : Callable {
   int all_gpus;
   int vpp;
   uint32_t pp_commsize;
+  Pipeline* pipeline = nullptr;
   ParallelismPolicy parallelismPolicy;
   Tick waiting_for_comm;
   Workload(
@@ -111,6 +118,11 @@ class Workload : Callable {
   void fire();
   void report();
   void check_for_sim_end();
+  bool try_acquire_communicator(
+      int communicator,
+      int layer_num,
+      const char* phase);
+  void release_communicator(int communicator);
   static int get_layer_numbers(std::string workload_input);
   CSVWriter* detailed;
   CSVWriter* end_to_end;
@@ -120,6 +132,7 @@ class Workload : Callable {
   int stat_row;
   int total_rows;
   bool registered_for_finished_streams;
+  bool completion_recorded;
 };
 } // namespace AstraSim
 #endif

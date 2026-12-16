@@ -23,8 +23,12 @@
 #include "ns3/csma-module.h"
 #include "ns3/internet-module.h"
 #include "ns3/network-module.h"
+#if __has_include("ns3/diffr.h")
+#include "ns3/diffr.h"
+#endif
 #include "entry.h"
 #include <algorithm>
+#include <chrono>
 #include <execinfo.h>
 #include <fstream>
 #include <functional>
@@ -130,8 +134,10 @@ public:
              << "\n";
       }
     }
-    // Gracefully stop NS3 so AstraSim can finish report/csv flushing.
-    Simulator::Stop();
+    // Do not stop ns-3 here.  AstraSim can reach sim_finish when the last
+    // workload pass is issued while transport QPs are still draining.  The
+    // final-drain logic below owns the stop decision after all QPs, receives,
+    // and ASTRA streams have completed.
     return 0;
   }
   double sim_time_resolution() { return 0; }
@@ -155,7 +161,23 @@ public:
 #endif
     return;
   }
-  virtual int sim_send(void *buffer,   
+  void sim_schedule_workload(
+      AstraSim::timespec_t delta, void (*handler)(void*), void* argument) override {
+#ifdef NS3_MTP
+    LogicalProcess* current = MtpInterface::GetSystem();
+    LogicalProcess* public_lp = MtpInterface::GetSystem(0);
+    MtpInterface::CriticalSection cs;
+    const Time now = current ? std::max(public_lp->Now(), current->Now())
+                             : public_lp->Now();
+    // NO_CONTEXT also prevents startup partitioning from moving PP state to
+    // a rank LP. Zero-delay model dependencies are not physical network links.
+    public_lp->ScheduleAt(Simulator::NO_CONTEXT, now + NanoSeconds(delta.time_val),
+                          MakeEvent(handler, argument));
+#else
+    sim_schedule(delta, handler, argument);
+#endif
+  }
+  virtual int sim_send(void *buffer,
                        uint64_t count, 
                        int type,       
                        int dst,
@@ -344,6 +366,23 @@ int main(int argc, char *argv[]) {
     return 0;
   }
   user_param.result_dir = NormalizeResultDir(user_param.result_dir);
+  int training_steps = 1;
+  if (const char* value = std::getenv("AS_TRAIN_STEPS")) {
+    try {
+      std::string steps(value);
+      if (steps.find_first_not_of("0123456789") != std::string::npos ||
+          (training_steps = std::stoi(steps)) < 1) {
+        throw std::invalid_argument("invalid step count");
+      }
+    } catch (const std::exception&) {
+      std::cerr << "AS_TRAIN_STEPS must be a positive integer" << std::endl;
+      return 1;
+    }
+  }
+  if (std::getenv("AS_DIFFR_MODE") && user_param.thread != 1) {
+    std::cerr << "DiffR currently requires -t 1" << std::endl;
+    return 1;
+  }
   if (!EnsureResultDir(user_param.result_dir)) {
     std::cerr << "failed to create result directory: " << user_param.result_dir << std::endl;
     return 1;
@@ -380,7 +419,7 @@ int main(int argc, char *argv[]) {
         nullptr,                  
         j,                        
         0,               
-        1,                        
+        training_steps,
         {gpu_num},
         {1},          
         "", 
@@ -406,6 +445,44 @@ int main(int argc, char *argv[]) {
     systems[i]->workload->fire();
   }
   std::cout << "simulator run " << std::endl;
+
+  std::atomic<bool> wall_watchdog_stop{false};
+  std::thread wall_watchdog;
+  const char* wall_watchdog_value =
+      std::getenv("AS_NS3_WALL_WATCHDOG_SECONDS");
+  const int wall_watchdog_seconds =
+      wall_watchdog_value == nullptr ? 0 : std::atoi(wall_watchdog_value);
+  const char* wall_watchdog_limit_value =
+      std::getenv("AS_NS3_WALL_WATCHDOG_DUMP_LIMIT");
+  const size_t wall_watchdog_dump_limit =
+      wall_watchdog_limit_value == nullptr
+          ? 12
+          : std::max(
+                1,
+                std::atoi(wall_watchdog_limit_value));
+  if (wall_watchdog_seconds > 0) {
+    wall_watchdog = std::thread([
+        &wall_watchdog_stop,
+        &systems,
+        wall_watchdog_seconds,
+        wall_watchdog_dump_limit]() {
+      while (!wall_watchdog_stop.load(std::memory_order_acquire)) {
+        for (int elapsed = 0;
+             elapsed < wall_watchdog_seconds &&
+             !wall_watchdog_stop.load(std::memory_order_acquire);
+             ++elapsed) {
+          std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        if (wall_watchdog_stop.load(std::memory_order_acquire)) {
+          break;
+        }
+        std::cerr << "[NS3 wall watchdog] active state after "
+                  << wall_watchdog_seconds << " wall seconds" << std::endl;
+        dump_active_qps(wall_watchdog_dump_limit);
+        dump_receive_mismatch(wall_watchdog_dump_limit);
+      }
+    });
+  }
 
   // Stop time must be configured before Run().
   Simulator::Stop(Seconds(2000000000));
@@ -464,6 +541,7 @@ int main(int argc, char *argv[]) {
   std::atomic<int> maintenance_scheduled{0};
   std::atomic<int> maintenance_started{0};
   std::atomic<int> maintenance_flushed{0};
+  std::atomic<bool> final_drain_stalled{false};
   std::function<void()> final_drain_pump;
   final_drain_pump = [
                          &systems,
@@ -473,6 +551,7 @@ int main(int argc, char *argv[]) {
                          &maintenance_scheduled,
                          &maintenance_started,
                          &maintenance_flushed,
+                         &final_drain_stalled,
                          &run_in_system_context,
                          &final_drain_pump]() {
     if (simulation_complete()) {
@@ -561,6 +640,9 @@ int main(int argc, char *argv[]) {
                   << std::endl;
 	        dump_active_qps(12);
 	        dump_receive_mismatch(12);
+	        final_drain_stalled.store(true, std::memory_order_release);
+	        Simulator::Stop();
+	        return;
 	      }
 	      non_quiescent_stagnant_pumps = 0;
 	    } else if (waiting_for_final_streams && !network_quiescent &&
@@ -605,8 +687,9 @@ int main(int argc, char *argv[]) {
     }
   };
   Simulator::Schedule(MilliSeconds(10), final_drain_pump);
-  bool final_drain_failed = false;
   Simulator::Run();
+  bool final_drain_failed =
+      final_drain_stalled.load(std::memory_order_acquire);
   while (!simulation_complete()) {
     int reconciled_receives = reconcile_pending_receives();
     if (reconciled_receives > 0) {
@@ -702,7 +785,14 @@ int main(int argc, char *argv[]) {
             << " recv_pending=" << recvHash.size()
             << " expected_pending=" << expected_receive_count() << std::endl;
 
+  wall_watchdog_stop.store(true, std::memory_order_release);
+  if (wall_watchdog.joinable()) {
+    wall_watchdog.join();
+  }
   Simulator::Destroy();
+#if __has_include("ns3/diffr.h")
+  ns3::diffr::Finish();
+#endif
   ns3_print_pxn_summary();
   ns3_print_routing_summary();
   const char* route_choice_file = std::getenv("AS_NS3_ROUTE_CHOICE_FILE");

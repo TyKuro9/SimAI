@@ -44,6 +44,8 @@ class RecvPacketEventHadndlerData : public BasicEventHandlerData,
       int vnet,
       int stream_num);
   RecvPacketEventHadndlerData(BaseStream*owner,EventType _event,AstraSim::ncclFlowTag _flowTag);
+  // Point-to-point workload traffic has no collective stream owner.
+  RecvPacketEventHadndlerData(Sys* node, const AstraSim::ncclFlowTag& tag);
 };
 } // namespace AstraSim
 #endif

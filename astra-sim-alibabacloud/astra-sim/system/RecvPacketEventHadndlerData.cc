@@ -6,6 +6,13 @@ LICENSE file in the root directory of this source tree.
 #include "RecvPacketEventHadndlerData.hh"
 namespace AstraSim {
 RecvPacketEventHadndlerData::RecvPacketEventHadndlerData(
+    Sys* node, const AstraSim::ncclFlowTag& tag)
+    : BasicEventHandlerData(node, EventType::General),
+      owner(nullptr), phase_owner(nullptr), phase_generation(0),
+      vnet(0), stream_num(-1), message_end(true), ready_time(Sys::boostedTick()),
+      flow_id(-1), channel_id(tag.channel_id), child_flow_id(-1), flowTag(tag) {}
+
+RecvPacketEventHadndlerData::RecvPacketEventHadndlerData(
     BaseStream* owner,
     int nodeId,
     EventType event,

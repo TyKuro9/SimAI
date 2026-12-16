@@ -1,0 +1,11 @@
+run_id,stage,seed,gpu,topology,workload,placement,route,pxn,edge_file,profile_file,mapping_file,reference_id,primary_ms
+256_DP64_P0_E1_17_HPN,pilot,17,256,HPN,DP64,P0,E1,off,topologies/256_HPN.csv,profiles/256.json,groups/256_DP_P0.json,256_DP64_P0_E1_17_ROFT,CCT
+256_DP64_P0_E1_17_Mix,pilot,17,256,Mix,DP64,P0,E1,off,topologies/256_Mix.csv,profiles/256.json,groups/256_DP_P0.json,256_DP64_P0_E1_17_ROFT,CCT
+256_DP64_P0_E1_17_RO,pilot,17,256,RO,DP64,P0,E1,off,topologies/256_RO.csv,profiles/256.json,groups/256_DP_P0.json,256_DP64_P0_E1_17_ROFT,CCT
+256_DP64_P0_E1_17_ROFT,pilot,17,256,ROFT,DP64,P0,E1,off,topologies/256_ROFT.csv,profiles/256.json,groups/256_DP_P0.json,256_DP64_P0_E1_17_ROFT,CCT
+256_DP64_P0_E1_17_ZCube,pilot,17,256,ZCube,DP64,P0,E1,off,topologies/256_ZCube.csv,profiles/256.json,groups/256_DP_P0.json,256_DP64_P0_E1_17_ROFT,CCT
+256_DP64_P0_E4_17_HPN,pilot,17,256,HPN,DP64,P0,E4,off,topologies/256_HPN.csv,profiles/256.json,groups/256_DP_P0.json,256_DP64_P0_E4_17_ROFT,CCT
+256_DP64_P0_E4_17_Mix,pilot,17,256,Mix,DP64,P0,E4,off,topologies/256_Mix.csv,profiles/256.json,groups/256_DP_P0.json,256_DP64_P0_E4_17_ROFT,CCT
+256_DP64_P0_E4_17_RO,pilot,17,256,RO,DP64,P0,E4,off,topologies/256_RO.csv,profiles/256.json,groups/256_DP_P0.json,256_DP64_P0_E4_17_ROFT,CCT
+256_DP64_P0_E4_17_ROFT,pilot,17,256,ROFT,DP64,P0,E4,off,topologies/256_ROFT.csv,profiles/256.json,groups/256_DP_P0.json,256_DP64_P0_E4_17_ROFT,CCT
+256_DP64_P0_E4_17_ZCube,pilot,17,256,ZCube,DP64,P0,E4,off,topologies/256_ZCube.csv,profiles/256.json,groups/256_DP_P0.json,256_DP64_P0_E4_17_ROFT,CCT

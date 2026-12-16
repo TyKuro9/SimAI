@@ -1,0 +1,58 @@
+{
+  "MTU_bytes": "9000 payload",
+  "additional_QP_sweep": [
+    "E2",
+    "E8",
+    "E16",
+    "E32"
+  ],
+  "backend_and_commit": "SimAI ns3 f0eea842aeaf3857194d50a742d0eb8137d48826",
+  "compute_overlap_and_bucket_policy": null,
+  "congestion_control_and_PFC": "CC_MODE 1; see transport.conf",
+  "default_placement_seed": 20261215,
+  "gpu_and_operator_trace_id": null,
+  "gpu_count_per_SN": 8,
+  "gpu_unidirectional_Gbps": 400,
+  "header_bytes": "52 data",
+  "intra_server_delay_ns": 25,
+  "intra_server_topology_and_rates": "1 NVSwitch, 1600Gbps per GPU",
+  "link_propagation_ns_by_role": {
+    "GL": 1000,
+    "LS": 1000
+  },
+  "paired_transport_seeds": [
+    17,
+    37,
+    59,
+    83,
+    109
+  ],
+  "queue_model_and_buffer_bytes": "ns3 dynamic PFC 128 MiB buffer",
+  "receive_reorder": "native fixed QP; no out-of-order completion",
+  "routing": [
+    "E1",
+    "E4",
+    "A4",
+    "D4"
+  ],
+  "sources": {
+    "a2a": "518717beddc020d13100e1a36b578b851caed693b64276cee4e7abfff881506a",
+    "a2a.cc": "4caec1d6605e37f6047117ec260e2dd08bfe6fbb7df15b420a3c6247b1e77868",
+    "aidc-route.h": "cd62ab894df5781b943ab0e43917fc41ddf2bcacb317c495643d6cff6d745031",
+    "bst": "6beeeb5c0778aea1a78935c62081e34b6dce656b1453ad84fa8a7f3244687c50",
+    "diffr.cc": "8763420d2895d7a490d3c97f80a1f9f5c95520a034b01db5cbc14dee3d03187d",
+    "diffr.h": "e0b1a50a37dafa2b5ef64bfd613e4a0d19f46304cb45d6d8ce4ca1844c7cf7cd",
+    "driver.cc": "a656bd5ee3d1dbc76cd180fe6beb75c38c48a39284790d57a8d7e9dd7d388619",
+    "libns3.36.1-point-to-point-debug.so": "a823f7c6c9ab8e17da44349192a4806101928b55c0974fada739be2ea48c537f",
+    "qbb-net-device.cc": "3fb3e386260eaa3ceb4006b018e99b0bf43d4f6abc3f9c293798c550fa27ee81",
+    "rdma-hw.cc": "cbff45fc7410704f285538316fa1b332098e23142e84b4ad34ae3152681d47d3",
+    "switch-mmu.cc": "bdaf230cb24f6503a6c53c6611f9687526814344ba57f4caeda302e572565108",
+    "switch-node.cc": "f11959e886fbd7bdc7a5e399b9ae06e562485c8559ee38a4142cf082c355ce7b"
+  },
+  "status": "SIMULATOR_ONLY",
+  "switch_internal_nonblocking": true,
+  "switch_processing_ns": "native ns3 channel and forwarding",
+  "token_expert_trace_id": null,
+  "transport_sha": "ff9130946a7bef44c3fff83e2b6b0a0c2d3e58236cba11f1fa6f9d71e287548b",
+  "window_ack_and_retry": "HAS_WIN=1, VAR_WIN=1, ACK interval 1"
+}

@@ -69,6 +69,9 @@ int main() {
       AstraSim::ParseNs3RoutingPolicy("spray_packet_dlb") ==
       Ns3RoutingPolicy::SprayPacketDlb);
   assert(
+      AstraSim::ParseNs3RoutingPolicy("spray_packet_dlb_legacy") ==
+      Ns3RoutingPolicy::SprayPacketDlb);
+  assert(
       AstraSim::ParseNs3RoutingPolicy("PACKET_DLB") ==
       Ns3RoutingPolicy::SprayPacketDlb);
   assert(AstraSim::IsNs3PacketDlbPolicy(Ns3RoutingPolicy::SprayPacketDlb));
@@ -100,6 +103,20 @@ int main() {
   assert(
       AstraSim::SplitNs3SprayBytes(10, 4) ==
       (std::vector<uint64_t>{3, 3, 2, 2}));
+  assert(
+      AstraSim::SplitNs3P2rLatencyCompensatedBytes(
+          8ULL << 20, 4, 10000) ==
+      (std::vector<uint64_t>{2034652, 2159652, 2159652, 2034652}));
+  assert(
+      AstraSim::SplitNs3P2rLatencyCompensatedBytes(
+          8ULL << 20, 3, 10000) ==
+      (std::vector<uint64_t>{4069304, 2159652, 2159652}));
+  assert(
+      AstraSim::SplitNs3P2rLatencyCompensatedBytes(10, 2, 10000) ==
+      (std::vector<uint64_t>{5, 5}));
+  assert(
+      AstraSim::SplitNs3P2rLatencyCompensatedBytes(10, 4, 0) ==
+      AstraSim::SplitNs3SprayBytes(10, 4));
   assert(AstraSim::ParseNs3DynamicChunkCount(nullptr) == 8);
   assert(AstraSim::ParseNs3DynamicChunkCount("32") == 32);
   assert(AstraSim::ParseNs3MultiQpCount(nullptr) == 4);

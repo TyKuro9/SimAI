@@ -4,6 +4,7 @@ LICENSE file in the root directory of this source tree.
 *******************************************************************************/
 
 #include "Layer.hh"
+#include "Pipeline.hh"
 #include "astra-sim/system/DataSet.hh"
 #include "astra-sim/system/IntData.hh"
 #include "astra-sim/system/MockNcclLog.h"
@@ -11,6 +12,12 @@ LICENSE file in the root directory of this source tree.
 // #ifdef ANALYTI
 #include "astra-sim/system/calbusbw.h"
 // #endif
+#include <atomic>
+#include <cstdlib>
+#include <mutex>
+#include <sstream>
+#include <unordered_map>
+#include <vector>
 
 #ifdef NS3_MPI
 #include "ns3/mpi-interface.h"
@@ -18,10 +25,301 @@ LICENSE file in the root directory of this source tree.
 using namespace ns3;
 #endif
 
+extern MockNccl::MockNcclGroup* GlobalGroup;
 
 
 
 namespace AstraSim {
+namespace {
+
+constexpr int kCommunicatorInstanceStride = 16;
+
+int communicator_gate_key(
+    MockNccl::GroupType group_type,
+    int communicator_instance) {
+  return static_cast<int>(group_type) +
+      communicator_instance * kCommunicatorInstanceStride;
+}
+
+void finish_ideal_collective(void* opaque) {
+  static_cast<DataSet*>(opaque)->notify_stream_finished(nullptr);
+}
+
+void rendezvous_ideal_dp(const Layer& layer, DataSet* dataset) {
+  // The explicit PP scheduler owns these events on the public workload LP.
+  // A zero-time collective still cannot complete before every member submits.
+  static std::map<std::tuple<int, int, int>, std::map<int, DataSet*>> pending;
+  const int rank = layer.generator->id;
+  const int group = GlobalGroup->GroupIndex.at({rank, MockNccl::GroupType::DP});
+  const auto key = std::make_tuple(group, layer.layer_num, layer.workload->pass_counter);
+  auto& arrivals = pending[key];
+  if (!arrivals.emplace(rank, dataset).second) {
+    throw std::runtime_error("duplicate ideal DP collective submission");
+  }
+  if (arrivals.size() != GlobalGroup->AllGroups.at(group).Ranks.size()) return;
+  for (const auto& arrival : arrivals) {
+    layer.generator->NI->sim_schedule_workload({NS, 0}, finish_ideal_collective,
+                                              arrival.second);
+  }
+  pending.erase(key);
+}
+
+struct RepeatLayerWaiter {
+  Layer* layer;
+  std::map<int, DataSet*>* datasets;
+  std::map<int, std::string>* cache_keys;
+  EventType finished_event;
+};
+
+struct RepeatLayerState {
+  int expected_ranks = 0;
+  bool ready = false;
+  uint64_t next_replay_occurrence = 1;
+  std::unordered_map<int, uint64_t> next_occurrence_by_rank;
+  std::unordered_map<int, Tick> durations;
+  std::map<uint64_t, std::vector<RepeatLayerWaiter>> replay_generations;
+};
+
+struct RepeatLayerReplay {
+  RepeatLayerWaiter waiter;
+  Tick duration;
+};
+
+std::unordered_map<std::string, RepeatLayerState> repeat_layer_states;
+std::mutex repeat_layer_states_mutex;
+std::atomic<uint64_t> repeat_layer_cache_hits{0};
+std::atomic<uint64_t> repeat_layer_rank_zero_hits{0};
+
+bool repeat_layer_cache_enabled() {
+  static const bool enabled = []() {
+    const char* value = std::getenv("AS_REPEAT_LAYER_CACHE");
+    return value != nullptr && std::string(value) != "0";
+  }();
+  return enabled;
+}
+
+void append_dimensions(
+    std::ostringstream& key,
+    const std::vector<bool>& dimensions) {
+  for (bool involved : dimensions) {
+    key << (involved ? '1' : '0');
+  }
+}
+
+std::string repeat_layer_key(
+    const Layer& layer,
+    const char* phase,
+    int group_index,
+    SchedulingPolicy scheduling,
+    CollectiveBarrier barrier) {
+  std::ostringstream key;
+  key << "phase=" << phase
+      << "|group=" << group_index
+      << "|sched=" << static_cast<int>(scheduling)
+      << "|barrier=" << static_cast<int>(barrier)
+      << "|policy=" << static_cast<int>(layer.specific_parallellism)
+      << "|fwd_compute=" << layer.fwd_pass_compute_time
+      << "|fwd_type=" << static_cast<int>(layer.fwd_pass_comm_type)
+      << "|fwd_group=" << static_cast<int>(layer.fwd_pass_group_type)
+      << "|fwd_size=" << layer.fwd_pass_comm_size
+      << "|fwd_dims=";
+  append_dimensions(key, layer.fwd_pass_comm_involved_dimensions);
+  key << "|ig_compute=" << layer.input_grad_compute_time
+      << "|ig_type=" << static_cast<int>(layer.input_grad_comm_type)
+      << "|ig_group=" << static_cast<int>(layer.input_grad_group_type)
+      << "|ig_size=" << layer.input_grad_comm_size
+      << "|ig_dims=";
+  append_dimensions(key, layer.input_grad_comm_involved_dimensions);
+  key << "|wg_compute=" << layer.weight_grad_compute_time
+      << "|wg_type=" << static_cast<int>(layer.weight_grad_comm_type)
+      << "|wg_group=" << static_cast<int>(layer.weight_grad_group_type)
+      << "|wg_size=" << layer.weight_grad_comm_size
+      << "|wg_dims=";
+  append_dimensions(key, layer.weight_grad_comm_involved_dimensions);
+  key << "|fwd_update=" << layer.fwd_update_time
+      << "|ig_update=" << layer.input_grad_update_time
+      << "|wg_update=" << layer.weight_grad_update_time;
+  return key.str();
+}
+
+struct RepeatLayerScope {
+  int group_index = -1;
+  int rank_count = 0;
+};
+
+RepeatLayerScope repeat_layer_scope(
+    const Layer& layer,
+    MockNccl::GroupType group_type) {
+  if (GlobalGroup == nullptr) {
+    return {};
+  }
+  auto group = GlobalGroup->GroupIndex.find(
+      std::make_pair(layer.generator->id, group_type));
+  if (group == GlobalGroup->GroupIndex.end()) {
+    return {};
+  }
+  auto info = GlobalGroup->AllGroups.find(group->second);
+  if (info == GlobalGroup->AllGroups.end() || info->second.nRanks <= 0) {
+    return {};
+  }
+  return {group->second, info->second.nRanks};
+}
+
+void schedule_repeat_replay(
+    const RepeatLayerWaiter& waiter,
+    const std::string& key,
+    Tick duration) {
+  DataSet* replay = new DataSet(0);
+  replay->finish_tick = replay->creation_tick + duration;
+  (*waiter.datasets)[replay->my_id] = replay;
+  (*waiter.cache_keys)[replay->my_id] = key;
+
+  waiter.layer->generator->try_register_event(
+      waiter.layer,
+      waiter.finished_event,
+      new IntData(replay->my_id),
+      duration);
+
+  uint64_t hits = ++repeat_layer_cache_hits;
+  if (waiter.layer->generator->id == 0) {
+    uint64_t rank_zero_hits = ++repeat_layer_rank_zero_hits;
+    if (rank_zero_hits <= 5 || rank_zero_hits % 100 == 0) {
+      std::cout << "[RepeatLayerCache] replayed collective for layer "
+                << waiter.layer->id << " after " << duration
+                << " cycles (rank-0 hit " << rank_zero_hits
+                << ", global hit " << hits << ")" << std::endl;
+    }
+  }
+}
+
+uint64_t collect_ready_repeat_generation(
+    RepeatLayerState& state,
+    std::vector<RepeatLayerReplay>& replays) {
+  if (!state.ready) {
+    return 0;
+  }
+  auto generation =
+      state.replay_generations.find(state.next_replay_occurrence);
+  if (generation == state.replay_generations.end() ||
+      static_cast<int>(generation->second.size()) < state.expected_ranks) {
+    return 0;
+  }
+
+  const uint64_t occurrence = generation->first;
+  replays.reserve(replays.size() + generation->second.size());
+  for (const RepeatLayerWaiter& waiter : generation->second) {
+    auto rank_duration =
+        state.durations.find(waiter.layer->generator->id);
+    if (rank_duration != state.durations.end()) {
+      replays.push_back({waiter, rank_duration->second});
+    }
+  }
+  state.replay_generations.erase(generation);
+  ++state.next_replay_occurrence;
+  return occurrence;
+}
+
+void finish_repeat_representative(
+    Layer* layer,
+    const std::string& key,
+    Tick duration) {
+  if (!repeat_layer_cache_enabled() || key.empty()) {
+    return;
+  }
+
+  std::vector<RepeatLayerReplay> replays;
+  int expected_ranks = 0;
+  uint64_t released_occurrence = 0;
+  {
+    std::lock_guard<std::mutex> lock(repeat_layer_states_mutex);
+    auto state_it = repeat_layer_states.find(key);
+    if (state_it == repeat_layer_states.end() ||
+        state_it->second.expected_ranks <= 0 ||
+        state_it->second.ready) {
+      return;
+    }
+    RepeatLayerState& state = state_it->second;
+    state.durations.emplace(layer->generator->id, duration);
+    if (static_cast<int>(state.durations.size()) < state.expected_ranks) {
+      return;
+    }
+
+    state.ready = true;
+    expected_ranks = state.expected_ranks;
+    released_occurrence =
+        collect_ready_repeat_generation(state, replays);
+  }
+
+  std::cout << "[RepeatLayerCache] representative ready across "
+            << expected_ranks << " ranks; releasing " << replays.size()
+            << " waiting collectives";
+  if (released_occurrence != 0) {
+    std::cout << " for occurrence " << released_occurrence;
+  }
+  std::cout << std::endl;
+  for (const RepeatLayerReplay& replay : replays) {
+    schedule_repeat_replay(replay.waiter, key, replay.duration);
+  }
+}
+
+bool replay_cached_collective(
+    Layer* layer,
+    const std::string& key,
+    std::map<int, DataSet*>& datasets,
+    std::map<int, std::string>& cache_keys,
+    EventType finished_event,
+    int expected_ranks) {
+  if (!repeat_layer_cache_enabled() || key.empty() || expected_ranks <= 0) {
+    return false;
+  }
+
+  RepeatLayerWaiter waiter{
+      layer, &datasets, &cache_keys, finished_event};
+  std::vector<RepeatLayerReplay> replays;
+  {
+    std::lock_guard<std::mutex> lock(repeat_layer_states_mutex);
+    auto& state = repeat_layer_states[key];
+    if (state.expected_ranks == 0) {
+      state.expected_ranks = expected_ranks;
+    } else if (state.expected_ranks != expected_ranks) {
+      return false;
+    }
+
+    uint64_t& next_occurrence =
+        state.next_occurrence_by_rank[layer->generator->id];
+    const uint64_t occurrence = next_occurrence++;
+    if (occurrence == 0) {
+      return false;
+    }
+    state.replay_generations[occurrence].push_back(waiter);
+    collect_ready_repeat_generation(state, replays);
+  }
+
+  for (const RepeatLayerReplay& replay : replays) {
+    schedule_repeat_replay(replay.waiter, key, replay.duration);
+  }
+  return true;
+}
+
+void record_collective_duration(
+    Layer* layer,
+    int dataset_id,
+    const std::map<int, DataSet*>& datasets,
+    std::map<int, std::string>& cache_keys) {
+  auto dataset = datasets.find(dataset_id);
+  auto key = cache_keys.find(dataset_id);
+  if (dataset == datasets.end() || key == cache_keys.end()) {
+    return;
+  }
+  finish_repeat_representative(
+      layer,
+      key->second,
+      Sys::boostedTick() - dataset->second->creation_tick);
+  cache_keys.erase(key);
+}
+
+} // namespace
+
 Layer::Layer(
     std::string id,
     int layer_num,
@@ -83,14 +381,102 @@ Layer::Layer(
   this->last_fwd_finished = 0;
   this->last_ig_finished = 0;
   this->last_wg_finished = 0;
+  this->fwd_communicator_acquired = false;
+  this->input_grad_communicator_acquired = false;
+  this->weight_grad_communicator_acquired = false;
+  this->fwd_communicator_instance = 0;
+  this->input_grad_communicator_instance = 0;
+  this->weight_grad_communicator_instance = 0;
   this->needs_fwd_in_bckwd_initiation = false;
   this->is_checkpoint = false;
   this->specific_parallellism = specific_policy;
   assert(generator != NULL);
 }
 
+bool Layer::try_acquire_fwd_communicator() {
+  if (fwd_pass_comm_type == ComType::None || fwd_pass_comm_size == 0) {
+    return true;
+  }
+  if (!workload->try_acquire_communicator(
+          communicator_gate_key(
+              fwd_pass_group_type, fwd_communicator_instance),
+          layer_num,
+          "forward")) {
+    return false;
+  }
+  fwd_communicator_acquired = true;
+  return true;
+}
+
+bool Layer::try_acquire_input_grad_communicator() {
+  if (input_grad_comm_type == ComType::None || input_grad_comm_size == 0) {
+    return true;
+  }
+  if (!workload->try_acquire_communicator(
+          communicator_gate_key(
+              input_grad_group_type, input_grad_communicator_instance),
+          layer_num,
+          "input_grad")) {
+    return false;
+  }
+  input_grad_communicator_acquired = true;
+  return true;
+}
+
+bool Layer::try_acquire_weight_grad_communicator() {
+  if (weight_grad_comm_type == ComType::None || weight_grad_comm_size == 0) {
+    return true;
+  }
+  if (!workload->try_acquire_communicator(
+          communicator_gate_key(
+              weight_grad_group_type, weight_grad_communicator_instance),
+          layer_num,
+          "weight_grad")) {
+    return false;
+  }
+  weight_grad_communicator_acquired = true;
+  return true;
+}
+
+void Layer::release_fwd_communicator() {
+  if (!fwd_communicator_acquired) {
+    return;
+  }
+  fwd_communicator_acquired = false;
+  workload->release_communicator(
+      communicator_gate_key(fwd_pass_group_type, fwd_communicator_instance));
+}
+
+void Layer::release_input_grad_communicator() {
+  if (!input_grad_communicator_acquired) {
+    return;
+  }
+  input_grad_communicator_acquired = false;
+  workload->release_communicator(communicator_gate_key(
+      input_grad_group_type, input_grad_communicator_instance));
+}
+
+void Layer::release_weight_grad_communicator() {
+  if (!weight_grad_communicator_acquired) {
+    return;
+  }
+  weight_grad_communicator_acquired = false;
+  workload->release_communicator(communicator_gate_key(
+      weight_grad_group_type, weight_grad_communicator_instance));
+}
+
 void Layer::call(EventType event, CallData* mdata) {
   if (event == EventType::Wight_Grad_Comm_Finished) {
+    if (workload->pipeline != nullptr && weight_grad_group_type == MockNccl::GroupType::DP) {
+      workload->pipeline->trace_dp_tail("dp_collective_complete", layer_num);
+    }
+    release_weight_grad_communicator();
+    int dataset_id = ((IntData*)mdata)->data;
+    record_collective_duration(
+        this,
+        dataset_id,
+        weight_grad_datasets,
+        weight_grad_repeat_cache_keys);
     last_wg_finished = Sys::boostedTick();
     generator->register_event(
         this,
@@ -99,6 +485,13 @@ void Layer::call(EventType event, CallData* mdata) {
         weight_grad_update_time);
     return;
   } else if (event == EventType::Input_Grad_Comm_Finished) {
+    release_input_grad_communicator();
+    int dataset_id = ((IntData*)mdata)->data;
+    record_collective_duration(
+        this,
+        dataset_id,
+        input_grad_datasets,
+        input_grad_repeat_cache_keys);
     last_ig_finished = Sys::boostedTick();
     generator->register_event(
         this,
@@ -107,6 +500,13 @@ void Layer::call(EventType event, CallData* mdata) {
         input_grad_update_time);
     return;
   } else if (event == EventType::Fwd_Comm_Finished) {
+    release_fwd_communicator();
+    int dataset_id = ((IntData*)mdata)->data;
+    record_collective_duration(
+        this,
+        dataset_id,
+        fwd_pass_datasets,
+        fwd_repeat_cache_keys);
     last_fwd_finished = Sys::boostedTick();
     generator->register_event(
         this, EventType::Fwd_Comm_Finished_After_Delay, mdata, fwd_update_time);
@@ -366,8 +766,11 @@ LayerData Layer::report(
       input_grad_group_type == MockNccl::GroupType::EP ? EP_size : TP_size;
   int fwd_pass_group_size =
       fwd_pass_group_type == MockNccl::GroupType::EP ? EP_size : TP_size;
+  const int expert_dp_size = workload->pipeline != nullptr && EP_size > DP_size
+                                 ? workload->all_gpus / (PP_size * EP_size)
+                                 : DP_size / EP_size;
   int weight_grad_group_size =
-      weight_grad_group_type == MockNccl::GroupType::DP_EP ? DP_size / EP_size
+      weight_grad_group_type == MockNccl::GroupType::DP_EP ? expert_dp_size
                                                            : DP_size;
   if (id != "embedding_layer"){
       pre_bubble_time += ((total_waiting_for_fwd_comm + total_forward_pass_compute + total_weight_grad_compute + total_input_grad_compute + total_waiting_for_ig_comm) / FREQ);
@@ -501,10 +904,16 @@ LayerData Layer::report(
       data = "total exposed comm," + to_string(total_exposed) + ",total comp," + to_string(total_compute) + ",total time," + to_string(total_time);
       EndToEnd->write_line(data);
 
-      Tick Expose_PP_time = (2 * vpp * GA * (pp_commsize * GBps / (param->net_work_param.pp_overlap_ratio) * 1e9) / FREQ );
-      Expose_PP_time *= (1-param->net_work_param.pp_overlap_ratio) ;
+      Tick Expose_PP_time = 0;
+      if (workload->pipeline != nullptr) {
+        Expose_PP_time = workload->pipeline->receive_wait_ticks() / FREQ;
+      } else {
+        Expose_PP_time = (2 * vpp * GA * (pp_commsize * GBps / (param->net_work_param.pp_overlap_ratio) * 1e9) / FREQ);
+        Expose_PP_time *= (1-param->net_work_param.pp_overlap_ratio);
+      }
       //pp bubble time
       pre_bubble_time *= static_cast<double>(PP_size - 1) / (GA * vpp);
+      if (workload->pipeline != nullptr) pre_bubble_time = 0;
       auto format_value = [](double value) {
         std::ostringstream stream;
        if (std::isfinite(value)) {
@@ -520,7 +929,9 @@ LayerData Layer::report(
         stream << std::fixed << std::setprecision(2) << percentage;
         return stream.str() + "%";
         };
-      std::string keys = "File name, Expose DP comm, Expose DP_EP comm, Expose TP comm, Expose_EP_comm, Expose_PP_comm, bubble time, total comp, total exposed comm, Total time";
+      std::string keys = workload->pipeline != nullptr
+          ? "File name, Expose DP comm, Expose DP_EP comm, Expose TP comm, Expose_EP_comm, Rank PP dependency wait, Formula bubble disabled, total comp, total exposed comm, Total time"
+          : "File name, Expose DP comm, Expose DP_EP comm, Expose TP comm, Expose_EP_comm, Expose_PP_comm, bubble time, total comp, total exposed comm, Total time";
       std::string values = run_name + ", " +
                           format_value(DP_comm) + " (" + format_percentage(DP_comm) + "), " +
                           format_value(DP_EP_comm) + " (" + format_percentage(DP_EP_comm) + "), " +
@@ -1065,6 +1476,7 @@ void Layer::issue_forward_pass_comm(
           "forward pass for layer-id %d is analytical ",
           layer_num);
     }
+    release_fwd_communicator();
     if (barrier == CollectiveBarrier::Blocking) {
       workload->call(EventType::General, NULL);
     }
@@ -1073,6 +1485,25 @@ void Layer::issue_forward_pass_comm(
   DataSet* fp = NULL;
   fwd_barrier = barrier;
   collective_counter++;
+  RepeatLayerScope cache_scope =
+      repeat_layer_scope(*this, fwd_pass_group_type);
+  std::string cache_key =
+      repeat_layer_key(
+          *this,
+          "forward",
+          cache_scope.group_index,
+          pref_scheduling,
+          barrier);
+  if (fwd_pass_comm_type != ComType::None && fwd_pass_comm_size > 0 &&
+      replay_cached_collective(
+          this,
+          cache_key,
+          fwd_pass_datasets,
+          fwd_repeat_cache_keys,
+          EventType::Fwd_Comm_Finished,
+          cache_scope.rank_count)) {
+    return;
+  }
   if (fwd_pass_comm_type == ComType::All_Reduce) {
     #ifdef PHY_MTP
     fp = generator->generate_all_reduce(
@@ -1090,6 +1521,7 @@ void Layer::issue_forward_pass_comm(
         layer_num);
     #endif
     if (!fp->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no forward pass collective for layer: "
@@ -1097,6 +1529,7 @@ void Layer::issue_forward_pass_comm(
       }
       collective_counter--;
       delete fp;
+      release_fwd_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1124,6 +1557,7 @@ void Layer::issue_forward_pass_comm(
         layer_num);
     #endif
     if (!fp->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no forward pass collective for layer: "
@@ -1131,6 +1565,7 @@ void Layer::issue_forward_pass_comm(
       }
       collective_counter--;
       delete fp;
+      release_fwd_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1158,6 +1593,7 @@ void Layer::issue_forward_pass_comm(
         layer_num);
     #endif
     if (!fp->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no forward pass collective for layer: "
@@ -1165,6 +1601,7 @@ void Layer::issue_forward_pass_comm(
       }
       collective_counter--;
       delete fp;
+      release_fwd_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1192,6 +1629,7 @@ void Layer::issue_forward_pass_comm(
         layer_num);
     #endif
     if (!fp->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no forward pass collective for layer: "
@@ -1199,6 +1637,7 @@ void Layer::issue_forward_pass_comm(
       }
       collective_counter--;
       delete fp;
+      release_fwd_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1225,6 +1664,7 @@ void Layer::issue_forward_pass_comm(
   }
   #ifndef PHY_MTP
   fwd_pass_datasets[fp->my_id] = fp;
+  fwd_repeat_cache_keys[fp->my_id] = cache_key;
   fp->set_notifier(this, EventType::Fwd_Comm_Finished);
   #endif
   NcclLog->writeLog(NcclLogLevel::DEBUG,"Fwd_Comm_Finished set_notifier success");
@@ -1246,6 +1686,7 @@ void Layer::issue_input_grad_comm(
         layer_num);
   }
     
+  release_input_grad_communicator();
   if (barrier == CollectiveBarrier::Blocking) {
     workload->call(EventType::General, NULL);
   }
@@ -1254,6 +1695,25 @@ void Layer::issue_input_grad_comm(
   DataSet* ig = NULL;
   ig_barrier = barrier;
   collective_counter++;
+  RepeatLayerScope cache_scope =
+      repeat_layer_scope(*this, input_grad_group_type);
+  std::string cache_key =
+      repeat_layer_key(
+          *this,
+          "input_grad",
+          cache_scope.group_index,
+          pref_scheduling,
+          barrier);
+  if (input_grad_comm_type != ComType::None && input_grad_comm_size > 0 &&
+      replay_cached_collective(
+          this,
+          cache_key,
+          input_grad_datasets,
+          input_grad_repeat_cache_keys,
+          EventType::Input_Grad_Comm_Finished,
+          cache_scope.rank_count)) {
+    return;
+  }
   if (input_grad_comm_type == ComType::All_Reduce) {
     #ifdef PHY_MTP
         ig = generator->generate_all_reduce(
@@ -1271,6 +1731,7 @@ void Layer::issue_input_grad_comm(
         layer_num);
     #endif
     if (!ig->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no input grad collective for layer: "
@@ -1278,6 +1739,7 @@ void Layer::issue_input_grad_comm(
       }
       collective_counter--;
       delete ig;
+      release_input_grad_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1305,6 +1767,7 @@ void Layer::issue_input_grad_comm(
         layer_num);
     #endif
     if (!ig->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no input grad collective for layer: "
@@ -1312,6 +1775,7 @@ void Layer::issue_input_grad_comm(
       }
       collective_counter--;
       delete ig;
+      release_input_grad_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1339,6 +1803,7 @@ void Layer::issue_input_grad_comm(
         layer_num);
     #endif
     if (!ig->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no input grad collective for layer: "
@@ -1346,6 +1811,7 @@ void Layer::issue_input_grad_comm(
       }
       collective_counter--;
       delete ig;
+      release_input_grad_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1373,6 +1839,7 @@ void Layer::issue_input_grad_comm(
         layer_num);
     #endif
     if (!ig->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no input grad collective for layer: "
@@ -1380,6 +1847,7 @@ void Layer::issue_input_grad_comm(
       }
       collective_counter--;
       delete ig;
+      release_input_grad_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1408,6 +1876,7 @@ void Layer::issue_input_grad_comm(
   }
   #ifndef PHY_MTP
   input_grad_datasets[ig->my_id] = ig;
+  input_grad_repeat_cache_keys[ig->my_id] = cache_key;
   ig->set_notifier(this, EventType::Input_Grad_Comm_Finished);
   #endif
 }
@@ -1428,6 +1897,7 @@ void Layer::issue_weight_grad_comm(
         layer_num);
   }
     
+  release_weight_grad_communicator();
   if (barrier == CollectiveBarrier::Blocking) {
     workload->call(EventType::General, NULL);
   }
@@ -1436,6 +1906,36 @@ void Layer::issue_weight_grad_comm(
   DataSet* wg = NULL;
   wg_barrier = barrier;
   collective_counter++;
+  if (workload->pipeline != nullptr && workload->pipeline->ideal_dp_network() &&
+      weight_grad_group_type == MockNccl::GroupType::DP &&
+      weight_grad_comm_type != ComType::None && weight_grad_comm_size != 0) {
+    // Account for the logical stream so the normal finish/update drain waits for it.
+    wg = new DataSet(1);
+    weight_grad_datasets[wg->my_id] = wg;
+    wg->set_notifier(this, EventType::Wight_Grad_Comm_Finished);
+    ++generator->streams_injected;
+    rendezvous_ideal_dp(*this, wg);
+    return;
+  }
+  RepeatLayerScope cache_scope =
+      repeat_layer_scope(*this, weight_grad_group_type);
+  std::string cache_key =
+      repeat_layer_key(
+          *this,
+          "weight_grad",
+          cache_scope.group_index,
+          pref_scheduling,
+          barrier);
+  if (weight_grad_comm_type != ComType::None && weight_grad_comm_size > 0 &&
+      replay_cached_collective(
+          this,
+          cache_key,
+          weight_grad_datasets,
+          weight_grad_repeat_cache_keys,
+          EventType::Wight_Grad_Comm_Finished,
+          cache_scope.rank_count)) {
+    return;
+  }
   if (weight_grad_comm_type == ComType::All_Reduce) {
     #ifdef PHY_MTP
     wg = generator->generate_all_reduce(
@@ -1453,6 +1953,7 @@ void Layer::issue_weight_grad_comm(
         layer_num);
     #endif
     if (!wg->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no weight grad collective for layer: "
@@ -1460,6 +1961,7 @@ void Layer::issue_weight_grad_comm(
       }
       collective_counter--;
       delete wg;
+      release_weight_grad_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1487,6 +1989,7 @@ void Layer::issue_weight_grad_comm(
         layer_num);
     #endif
     if (!wg->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no weight grad collective for layer: "
@@ -1494,6 +1997,7 @@ void Layer::issue_weight_grad_comm(
       }
       collective_counter--;
       delete wg;
+      release_weight_grad_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1522,6 +2026,7 @@ void Layer::issue_weight_grad_comm(
         layer_num);
     #endif
     if (!wg->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no weight grad collective for layer: "
@@ -1529,6 +2034,7 @@ void Layer::issue_weight_grad_comm(
       }
       collective_counter--;
       delete wg;
+      release_weight_grad_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1556,6 +2062,7 @@ void Layer::issue_weight_grad_comm(
         layer_num);
     #endif
     if (!wg->active) {
+      finish_repeat_representative(this, cache_key, 0);
       if (generator->id == 0) {
         std::cout
             << "info: all dims disabled, no weight grad collective for layer: "
@@ -1563,6 +2070,7 @@ void Layer::issue_weight_grad_comm(
       }
       collective_counter--;
       delete wg;
+      release_weight_grad_communicator();
       if (barrier == CollectiveBarrier::Blocking) {
         workload->call(EventType::General, NULL);
       }
@@ -1589,6 +2097,7 @@ void Layer::issue_weight_grad_comm(
   }
   #ifndef PHY_MTP
   weight_grad_datasets[wg->my_id] = wg;
+  weight_grad_repeat_cache_keys[wg->my_id] = cache_key;
   wg->set_notifier(this, EventType::Wight_Grad_Comm_Finished);
   #endif
 }

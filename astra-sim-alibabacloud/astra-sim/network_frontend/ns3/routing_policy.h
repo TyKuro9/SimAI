@@ -78,6 +78,7 @@ inline Ns3RoutingPolicy ParseNs3RoutingPolicy(const char* value) {
     return Ns3RoutingPolicy::SprayDisjointChunk;
   }
   if (normalized == "spray_packet_dlb" ||
+      normalized == "spray_packet_dlb_legacy" ||
       normalized == "packet_dlb" ||
       normalized == "packet_spray" || normalized == "dlb_spray") {
     return Ns3RoutingPolicy::SprayPacketDlb;
@@ -100,7 +101,7 @@ inline Ns3RoutingPolicy ParseNs3RoutingPolicy(const char* value) {
       "spray_dual_table/dual_table_flowlet, spray_adaptive/eta_spray, or "
       "spray_dynamic_chunk/chunk_spray, "
       "spray_disjoint_chunk/zcube_disjoint_chunk, "
-      "spray_packet_dlb/packet_dlb, or "
+      "spray_packet_dlb/spray_packet_dlb_legacy/packet_dlb, or "
       "spray_switch_dlb/switch_packet_dlb, or "
       "spray_multi_qp_dlb/multi_qp_packet_dlb");
 }
@@ -176,6 +177,54 @@ inline std::vector<uint64_t> SplitNs3SprayBytes(
   for (uint32_t index = 0; index < remainder; ++index) {
     ++stripes[index];
   }
+  return stripes;
+}
+
+inline std::vector<uint64_t> SplitNs3P2rLatencyCompensatedBytes(
+    uint64_t total_bytes,
+    uint32_t worker_count,
+    uint64_t extra_long_path_latency_ns) {
+  std::vector<uint64_t> stripes;
+  if (worker_count == 3 && total_bytes >= 3) {
+    const uint64_t long_bytes = (total_bytes + 1) / 2;
+    const uint64_t short_bytes = total_bytes - long_bytes;
+    stripes = {
+        long_bytes,
+        (short_bytes + 1) / 2,
+        short_bytes / 2,
+    };
+  } else {
+    stripes = SplitNs3SprayBytes(total_bytes, worker_count);
+  }
+  if ((stripes.size() != 3 && stripes.size() != 4) ||
+      extra_long_path_latency_ns == 0) {
+    return stripes;
+  }
+
+  // Three workers map one-to-one to P2R's 200G/100G/100G NICs. Four-worker
+  // compatibility mode reduces the hint modulo three, so workers 0/3 share
+  // the 200G NIC. Shift bytes until the projected lane tails match.
+  const uint64_t requested_shift =
+      extra_long_path_latency_ns > UINT64_MAX / 25
+          ? UINT64_MAX
+          : (extra_long_path_latency_ns * 25 + 1) / 2;
+  const uint64_t removable_zero = stripes[0] > 1 ? stripes[0] - 1 : 0;
+  const uint64_t removable_last =
+      stripes.size() == 4 && stripes[3] > 1 ? stripes[3] - 1 : 0;
+  const uint64_t shift = std::min(
+      requested_shift, removable_zero + removable_last);
+  const uint64_t shift_zero =
+      stripes.size() == 3
+          ? shift
+          : std::min((shift + 1) / 2, removable_zero);
+  const uint64_t shift_last = shift - shift_zero;
+
+  stripes[0] -= shift_zero;
+  if (stripes.size() == 4) {
+    stripes[3] -= shift_last;
+  }
+  stripes[1] += (shift + 1) / 2;
+  stripes[2] += shift / 2;
   return stripes;
 }
 

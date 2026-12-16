@@ -1,0 +1,26 @@
+HYBRID_TRANSFORMER_FWD_IN_BCKWD model_parallel_NPU_group: 8 ep: 1 pp: 8 vpp: 1 ga: 12 all_gpus: 576 checkpoints: 0 checkpoint_initiates: 0 pp_comm: 33554432 pp_schedule: 1f1b pp_microbatch_ranges: 0-1,2-3,4-5,6-7,8-9,10-11,12-13,14-15,16-17,18-19,20-21,22-23
+24
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+embedding_layer -1 0 NONE 0 0 NONE 0 0 NONE 0 100
+final_column -1 0 NONE 0 0 NONE 0 0 NONE 0 100

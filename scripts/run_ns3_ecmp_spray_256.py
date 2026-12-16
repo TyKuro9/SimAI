@@ -61,7 +61,7 @@ FLOW_FILE {flow_file}
 TRACE_FILE {trace_file}
 TRACE_OUTPUT_FILE /dev/null
 FCT_OUTPUT_FILE {fct_output_file}
-PFC_OUTPUT_FILE /dev/null
+PFC_OUTPUT_FILE {pfc_output_file}
 
 SIMULATOR_STOP_TIME 40000000000000.00
 
@@ -104,6 +104,7 @@ KMIN_MAP 6 25000000000 100 50000000000 200 100000000000 400 200000000000 300 400
 PMAX_MAP 6 25000000000 0.2 50000000000 0.2 100000000000 0.2 200000000000 0.8 400000000000 0.2 1600000000000 0.2
 
 BUFFER_SIZE {buffer_size_mib}
+{bandwidth_monitor_config}
 """
 
 SUMMARY_RE = re.compile(
@@ -150,6 +151,13 @@ def write_config(
     buffer_size_mib: int = 32,
     global_bdp_window: bool = False,
     has_window: bool = True,
+    bandwidth_monitor: bool = False,
+    bandwidth_monitor_interval_us: int = 50,
+    bandwidth_monitor_end_us: int = 20000,
+    pfc_output: bool = False,
+    qp_monitor: bool = False,
+    qp_monitor_interval_us: int = 10,
+    qp_monitor_end_us: int = 20000,
 ) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)
     for stale_name in (
@@ -160,6 +168,7 @@ def write_config(
         "path_dispersion.csv",
         "packet_dlb_paths.csv",
         "packet_dlb_paths.csv.tmp",
+        "pfc.txt",
         "route_choices.csv",
         "route_choices.csv.tmp",
         "run.log",
@@ -167,6 +176,9 @@ def write_config(
         "spray_subflows.csv",
         "stripe_metrics.csv",
         "stripe_flow_metrics.csv",
+        "bandwidth.csv",
+        "qp_rate.csv",
+        "qp_cnp.csv",
     ):
         stale_path = run_dir / stale_name
         if stale_path.exists():
@@ -175,15 +187,39 @@ def write_config(
     trace_file = run_dir / "trace.txt"
     flow_file.write_text("0\n")
     trace_file.write_text("0\n")
+    monitor_lines = []
+    monitor_end_us = 0
+    if bandwidth_monitor:
+        monitor_lines.extend(
+            [
+                f"BW_MON_FILE {run_dir / 'bandwidth.csv'}",
+                f"BW_MON_INTERVAL {bandwidth_monitor_interval_us}",
+            ]
+        )
+        monitor_end_us = max(monitor_end_us, bandwidth_monitor_end_us)
+    if qp_monitor:
+        monitor_lines.extend(
+            [
+                f"RATE_MON_FILE {run_dir / 'qp_rate.csv'}",
+                f"CNP_MON_FILE {run_dir / 'qp_cnp.csv'}",
+                f"QP_MON_INTERVAL {qp_monitor_interval_us}",
+            ]
+        )
+        monitor_end_us = max(monitor_end_us, qp_monitor_end_us)
+    if monitor_lines:
+        monitor_lines.extend(["MON_START 0", f"MON_END {monitor_end_us}"])
+
     config = run_dir / "ns3.conf"
     config.write_text(
         CONFIG_TEMPLATE.format(
             flow_file=flow_file,
             trace_file=trace_file,
             fct_output_file=fct_output_file or run_dir / "fct.txt",
+            pfc_output_file=run_dir / "pfc.txt" if pfc_output else "/dev/null",
             buffer_size_mib=buffer_size_mib,
             global_t=1 if global_bdp_window else 0,
             has_win=1 if has_window else 0,
+            bandwidth_monitor_config="\n".join(monitor_lines),
         )
     )
     return config
@@ -199,6 +235,13 @@ def read_jct(path: Path) -> Optional[float]:
             except ValueError:
                 continue
     return None
+
+
+def count_file_lines(path: Path) -> int:
+    if not path.exists():
+        return 0
+    with path.open("rb") as input_file:
+        return sum(1 for _ in input_file)
 
 
 def percentile(values: Sequence[float], q: float) -> Optional[float]:
@@ -402,6 +445,71 @@ def load_subflow_rows(path: Path) -> list[dict[str, object]]:
     return out
 
 
+def parse_bandwidth_stats(path: Path) -> dict[str, object]:
+    """Summarize sampled per-port bandwidth without mixing time slices."""
+    if not path.exists() or path.stat().st_size == 0:
+        return {
+            "bandwidth_samples": 0,
+            "bandwidth_sample_times": 0,
+            "bandwidth_max_gbps": None,
+            "bandwidth_mean_gbps": None,
+            "bandwidth_max_mean_ratio": None,
+            "bandwidth_interval_ratio_mean": None,
+            "bandwidth_interval_ratio_max": None,
+            "bandwidth_peak_time_ns": None,
+        }
+
+    values: list[float] = []
+    by_time: dict[int, list[float]] = defaultdict(list)
+    with path.open(newline="") as input_file:
+        reader = csv.DictReader(input_file, skipinitialspace=True)
+        for row in reader:
+            try:
+                timestamp = int(str(row["time"]).strip())
+                bandwidth = float(str(row["bandwidth"]).strip())
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not math.isfinite(bandwidth) or bandwidth < 0:
+                continue
+            values.append(bandwidth)
+            by_time[timestamp].append(bandwidth)
+
+    interval_ratios: dict[int, float] = {}
+    for timestamp, samples in by_time.items():
+        mean_value = statistics.mean(samples)
+        if mean_value:
+            interval_ratios[timestamp] = max(samples) / mean_value
+
+    overall_mean = statistics.mean(values) if values else None
+    peak_time = (
+        max(interval_ratios, key=interval_ratios.get)
+        if interval_ratios
+        else None
+    )
+    return {
+        "bandwidth_samples": len(values),
+        "bandwidth_sample_times": len(by_time),
+        "bandwidth_max_gbps": max(values) if values else None,
+        "bandwidth_mean_gbps": overall_mean,
+        "bandwidth_max_mean_ratio": (
+            max(values) / overall_mean
+            if values and overall_mean
+            else None
+        ),
+        "bandwidth_interval_ratio_mean": (
+            statistics.mean(interval_ratios.values())
+            if interval_ratios
+            else None
+        ),
+        "bandwidth_interval_ratio_max": (
+            max(interval_ratios.values())
+            if interval_ratios
+            else None
+        ),
+        "bandwidth_peak_time_ns": peak_time,
+    }
+
+
 def summarize_run(run_dir: Path) -> dict[str, object]:
     fct_rows = parse_fct(run_dir / "fct.txt")
     subflow_rows = load_subflow_rows(run_dir / "spray_subflows.csv")
@@ -584,8 +692,10 @@ def summarize_run(run_dir: Path) -> dict[str, object]:
 
     link_mean = statistics.mean(link_values) if link_values else None
     link_stdev = statistics.pstdev(link_values) if len(link_values) > 1 else 0.0
+    bandwidth_summary = parse_bandwidth_stats(run_dir / "bandwidth.csv")
     return {
         **fct_summary,
+        **bandwidth_summary,
         "subflow_records": len(subflow_rows),
         "route_qps": len(routes_by_qp),
         "route_rows": sum(len(rows) for rows in routes_by_qp.values()),
@@ -643,6 +753,7 @@ def summarize_run(run_dir: Path) -> dict[str, object]:
         else None,
         "source_nic_port_shares": source_port_shares,
         "link_count": len(link_values),
+        "link_bytes_total": sum(link_values) if link_values else None,
         "link_bytes_mean": link_mean,
         "link_bytes_p95": percentile(link_values, 0.95),
         "link_bytes_max": max(link_values) if link_values else None,
@@ -655,31 +766,91 @@ def summarize_run(run_dir: Path) -> dict[str, object]:
     }
 
 
+DIFFR_MODES = ("min_packet", "detour_static", "diffr_local_packet", "diffr_local_remote_packet",
+               "diffr_redundancy_packet")
+
+
 def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[str, object]:
     jct_only = bool(getattr(args, "jct_only", False))
     fct_only = bool(getattr(args, "fct_only", False))
     no_fct_output = bool(getattr(args, "no_fct_output", False))
     run_dir = args.output_dir / topology_name / policy
+    diffr = policy if policy in DIFFR_MODES else None
+    if diffr:
+        if args.pxn_policy != "off" or args.nvls_enable or args.threads != 1 or jct_only:
+            raise ValueError("DiffR requires --threads 1, PXN and NVLS off, and completion tracing")
+        if not 0 <= args.diffr_tq <= 2**32 - 1:
+            raise ValueError("invalid DiffR queue threshold in bytes")
+        if not 0 <= args.diffr_detour_cap_pct <= 100:
+            raise ValueError("--diffr-detour-cap-pct must be 0..100")
+        if args.diffr_detour_cap_pct != 100 and diffr not in ("diffr_local_remote_packet", "diffr_redundancy_packet"):
+            raise ValueError("detour caps require a DiffR mode with remote feedback")
+        if diffr == "diffr_redundancy_packet" and not (args.diffr_demand and args.diffr_demand.is_file()):
+            raise ValueError("redundancy routing requires a pre-run --diffr-demand matrix")
+        if (run_dir / "counters.csv").exists():
+            raise ValueError("use a new output directory for a DiffR run")
+        # Reuse the switch packet transport (NIC arbitration and receiver credits).
+        policy = "spray_switch_dlb"
+        fct_only = True
     config = write_config(
         run_dir,
         Path("/dev/null") if jct_only or no_fct_output else None,
         args.buffer_size_mib,
         args.global_bdp_window,
         not args.disable_send_window,
+        args.bandwidth_monitor,
+        args.bandwidth_monitor_interval_us,
+        args.bandwidth_monitor_end_us,
+        args.pfc_output,
+        args.qp_monitor,
+        args.qp_monitor_interval_us,
+        args.qp_monitor_end_us,
     )
     if jct_only or fct_only:
         (run_dir / "send.txt").symlink_to("/dev/null")
     route_choice_file = run_dir / "route_choices.csv"
     env = os.environ.copy()
+    direct_qp_launch = bool(
+        args.direct_qp_launch
+        or (
+            env.get("AS_NS3_DIRECT_QP_LAUNCH")
+            and env["AS_NS3_DIRECT_QP_LAUNCH"] != "0"
+        )
+    )
+    repeat_layer_cache = bool(
+        args.repeat_layer_cache
+        or (
+            env.get("AS_REPEAT_LAYER_CACHE")
+            and env["AS_REPEAT_LAYER_CACHE"] != "0"
+        )
+    )
     env.update(
         {
             "AS_SEND_LAT": str(args.send_latency),
-            "AS_NVLS_ENABLE": "0",
+            "AS_NVLS_ENABLE": "1" if args.nvls_enable else "0",
             "AS_PXN_ENABLE": "1" if args.pxn_policy != "off" else "0",
             "AS_PXN_POLICY": args.pxn_policy,
             "AS_NS3_ROUTING_POLICY": policy,
             "AS_NS3_SPRAY_WIDTH": str(args.spray_width),
             "AS_NS3_MULTI_QP_COUNT": str(args.multi_qp_count),
+            "AS_NS3_SWITCH_DLB_LANE_WORKERS": str(
+                args.switch_dlb_lane_workers
+            ),
+            "AS_NS3_SWITCH_DLB_LANE_CHUNKS": str(
+                args.switch_dlb_lane_chunks
+            ),
+            "AS_NS3_SWITCH_DLB_LANE_WORKER_MIN_BYTES": str(
+                args.switch_dlb_lane_worker_min_mib * 1024 * 1024
+            ),
+            "AS_NS3_SWITCH_DLB_LANE_CHUNK_MIN_BYTES": str(
+                args.switch_dlb_lane_chunk_min_mib * 1024 * 1024
+            ),
+            "AS_NS3_SWITCH_DLB_PATH_CANDIDATE_WIDTH": str(
+                args.switch_dlb_path_candidate_width
+            ),
+            "AS_NS3_SWITCH_DLB_P2R_LANE_LATENCY_COMPENSATION_NS": str(
+                args.p2r_lane_latency_compensation_us * 1000
+            ),
             "AS_NS3_PACKET_DLB_PATH_SAMPLE_WIDTH": str(
                 args.packet_dlb_path_width
             ),
@@ -689,8 +860,109 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
             "AS_NS3_PACKET_DLB_TWO_FOUR_HOP": (
                 "1" if args.packet_dlb_two_four_hop else "0"
             ),
-            "AS_NS3_PACKET_DLB_SELECTIVE_CREDIT": (
-                "0" if args.disable_packet_dlb_selective_credit else "1"
+            "AS_NS3_PACKET_DLB_HOP_AWARE": (
+                "1" if args.packet_dlb_hop_aware else "0"
+            ),
+            "AS_NS3_PACKET_DLB_EXTRA_HOP_PENALTY_NS": str(
+                max(0, args.packet_dlb_extra_hop_penalty_ns)
+            ),
+        "AS_NS3_PACKET_DLB_SELECTIVE_CREDIT": (
+				"0"
+				if args.disable_packet_dlb_selective_credit
+				or policy == "spray_packet_dlb_legacy"
+				else "1"
+			),
+            "AS_NS3_PACKET_DLB_WINDOW_BYTES": str(
+                max(0, args.packet_window_bytes)
+            ),
+        "AS_NS3_PACKET_DLB_OUT_OF_ORDER_COMPLETION": (
+				"1"
+				if args.packet_dlb_out_of_order_completion
+				and policy != "spray_packet_dlb_legacy"
+				else "0"
+			),
+            "AS_NS3_PACKET_DLB_OUT_OF_ORDER_MIN_BYTES": str(
+                args.packet_dlb_out_of_order_min_mib * 1024 * 1024
+            ),
+            "AS_NS3_PACKET_DLB_P2R_CAPACITY_PAIRING": (
+                "1" if args.p2r_capacity_pairing else "0"
+            ),
+            "AS_NS3_PACKET_DLB_P2R_DYNAMIC_ENDPOINT_PAIRING": (
+                "1" if args.p2r_dynamic_endpoint_pairing else "0"
+            ),
+            "AS_NS3_PACKET_DLB_P2R_CROSS_CAPACITY_PAIRING": (
+                "1" if args.p2r_cross_capacity_pairing else "0"
+            ),
+            "AS_NS3_SWITCH_DLB_P2R_SOURCE_COMPLETION_AWARE": (
+                "1" if args.p2r_source_completion_aware else "0"
+            ),
+            "AS_NS3_SWITCH_DLB_P2R_HYBRID_ENDPOINT_PAIRING": (
+                "1" if args.p2r_hybrid_endpoint_pairing else "0"
+            ),
+            "AS_NS3_SWITCH_DLB_ENDPOINT_ETA": (
+                "0" if args.disable_switch_dlb_endpoint_eta else "1"
+            ),
+            "AS_NS3_SWITCH_DLB_LOW_CONCURRENCY_LEGACY": (
+                "0"
+                if args.disable_switch_dlb_low_concurrency_legacy
+                else "1"
+            ),
+            "AS_NS3_SWITCH_DLB_BULK_MAKESPAN": (
+                "0" if args.disable_switch_dlb_bulk_makespan else "1"
+            ),
+            "AS_NS3_SWITCH_DLB_SMALL_COLLECTIVE_MAKESPAN": (
+                "0"
+                if args.disable_switch_dlb_small_collective_makespan
+                else "1"
+            ),
+            "AS_NS3_SWITCH_DLB_SMALL_COLLECTIVE_MIN_BYTES": str(
+                args.switch_dlb_small_collective_min_mib * 1024 * 1024
+            ),
+            "AS_NS3_SWITCH_DLB_SMALL_COLLECTIVE_MAX_BYTES": str(
+                args.switch_dlb_small_collective_max_mib * 1024 * 1024
+            ),
+            "AS_NS3_SWITCH_DLB_SMALL_COLLECTIVE_MIN_ACTIVE_QPS": str(
+                args.switch_dlb_small_collective_min_active_qps
+            ),
+            "AS_NS3_SWITCH_DLB_HYBRID_MAKESPAN": (
+                "1" if args.switch_dlb_hybrid_makespan else "0"
+            ),
+            "AS_NS3_SWITCH_DLB_GLOBAL_MAKESPAN": (
+                "1" if args.switch_dlb_global_makespan else "0"
+            ),
+            "AS_NS3_SWITCH_DLB_ASYMMETRIC_LIVE_ETA": (
+                "1" if args.switch_dlb_asymmetric_live_eta else "0"
+            ),
+            "AS_NS3_SWITCH_DLB_GLOBAL_WORK_CONSERVING_LANES": (
+                "1"
+                if args.switch_dlb_global_work_conserving_lanes
+                else "0"
+            ),
+            "AS_NS3_SWITCH_DLB_GLOBAL_EARLIEST_SOURCE_WAKEUP": (
+                "1"
+                if args.switch_dlb_global_earliest_source_wakeup
+                else "0"
+            ),
+            "AS_NS3_SWITCH_DLB_SHARED_SOURCE_LEDGER": (
+                "1" if args.switch_dlb_shared_source_ledger else "0"
+            ),
+            "AS_NS3_SWITCH_DLB_RESERVE_ALL_PATH_EDGES": (
+                "1" if args.switch_dlb_reserve_all_path_edges else "0"
+            ),
+            "AS_NS3_SWITCH_DLB_GLOBAL_MAKESPAN_MAX_BYTES": str(
+                args.switch_dlb_global_makespan_max_mib * 1024 * 1024
+            ),
+            "AS_NS3_SWITCH_DLB_BULK_MAKESPAN_MIN_BYTES": str(
+                args.switch_dlb_bulk_threshold_mib * 1024 * 1024
+            ),
+            "AS_NS3_SWITCH_DLB_HYBRID_INDIRECT_MIN_BYTES": str(
+                args.switch_dlb_hybrid_indirect_min_mib * 1024 * 1024
+            ),
+            "AS_NS3_SWITCH_DLB_SOURCE_SERVICE_MAX_BYTES": str(
+                args.switch_dlb_source_service_max_mib * 1024 * 1024
+            ),
+            "AS_NS3_SWITCH_DLB_EAGER_PREBIND_MAX_BYTES": str(
+                args.switch_dlb_eager_prebind_max_mib * 1024 * 1024
             ),
             "AS_NS3_DYNAMIC_CHUNKS": str(
                 getattr(args, "dynamic_chunks", 8)
@@ -700,10 +972,25 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
             "AS_NS3_FLOWLET_HYSTERESIS_NS": str(args.flowlet_hysteresis_ns),
             "AS_NS3_COMPLETION_LOG": "0" if jct_only else "1",
             "AS_FCT_OUTPUT": "0" if jct_only or no_fct_output else "1",
-            "AS_NS3_ROUTING_STATS": "0" if jct_only else "1",
+            "AS_NS3_ROUTING_STATS": (
+                "1" if not jct_only or args.jct_routing_stats else "0"
+            ),
+            "AS_NS3_PFC_FLUSH": "1" if args.pfc_output else "0",
+            "AS_NS3_DIRECT_QP_LAUNCH": "1" if direct_qp_launch else "0",
+            "AS_REPEAT_LAYER_CACHE": "1" if repeat_layer_cache else "0",
+            "AS_COMMUNICATOR_GATE_SUMMARY": (
+                "1" if args.communicator_gate_summary else "0"
+            ),
         }
     )
     env.update(getattr(args, "extra_env", {}))
+    if diffr:
+        env.update(AS_DIFFR_MODE=diffr, AS_DIFFR_DIR=str(run_dir.resolve()),
+                   AS_DIFFR_DETOUR_CAP_PCT=str(args.diffr_detour_cap_pct),
+                   AS_DIFFR_TQ=str(args.diffr_tq), AS_DIFFR_LOW=str(args.diffr_tq // 2),
+                   AS_DIFFR_SCOPE=args.diffr_relay_scope, AS_DIFFR_SEED=str(args.diffr_seed))
+        if diffr == "diffr_redundancy_packet":
+            env["AS_DIFFR_DEMAND"] = str(args.diffr_demand.resolve())
     for variable in (
         "AS_NS3_SUBFLOW_OUTPUT_FILE",
         "AS_NS3_ROUTE_CHOICE_FILE",
@@ -712,10 +999,17 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
         "AS_NS3_STRIPE_METRICS_FILE",
     ):
         env.pop(variable, None)
-    if not jct_only:
+    if args.packet_dlb_path_stats:
+        env["AS_NS3_PACKET_DLB_PATH_STATS_FILE"] = str(
+            run_dir / "packet_dlb_paths.csv"
+        )
+    if not jct_only and not fct_only:
         env["AS_NS3_STRIPE_METRICS_FILE"] = str(
             run_dir / "stripe_metrics.csv"
         )
+    # FCT-only runs keep the completion records but skip million-row routing
+    # dumps; use the normal diagnostic mode when route/path statistics are
+    # needed.
     if not jct_only and not fct_only:
         env.update(
             {
@@ -762,6 +1056,16 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
         while True:
             now = time.monotonic()
             current_jct = read_jct(run_dir / "EndToEnd.csv")
+            fct_path = run_dir / "fct.txt"
+            fct_records = (
+                count_file_lines(fct_path)
+                if args.expected_fct_count > 0
+                else 0
+            )
+            expected_fct_ready = (
+                args.expected_fct_count == 0
+                or fct_records >= args.expected_fct_count
+            )
             if current_jct is not None and not saw_jct:
                 saw_jct = True
                 jct_seen_at = now
@@ -786,8 +1090,23 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
                 # runner deliberately stops NS3 before its optional teardown.
                 return_code = 0
                 break
-            if fct_only and saw_jct:
-                fct_path = run_dir / "fct.txt"
+            if fct_only and saw_jct and not diffr:
+                if args.expected_fct_count > 0 and expected_fct_ready:
+                    log.write(
+                        "\n[RUNNER] JCT observed and expected FCT count "
+                        f"reached ({fct_records}/{args.expected_fct_count}); "
+                        "terminating FCT-only run.\n"
+                    )
+                    log.flush()
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=10)
+                    return_code = 0
+                    break
                 if fct_path.exists() and fct_path.stat().st_size > 0:
                     stat = fct_path.stat()
                     current_signature = (stat.st_size, stat.st_mtime_ns)
@@ -795,6 +1114,8 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
                         fct_signature = current_signature
                         fct_idle_since = now
                     elif (
+                        args.expected_fct_count == 0
+                        and
                         fct_idle_since is not None
                         and now - fct_idle_since >= args.fct_idle_grace_seconds
                     ):
@@ -813,7 +1134,12 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
                                 proc.wait(timeout=10)
                         return_code = 0
                         break
-            if saw_jct and route_choice_file.exists() and route_choice_file.stat().st_size > 0:
+            if (
+                saw_jct
+                and expected_fct_ready
+                and route_choice_file.exists()
+                and route_choice_file.stat().st_size > 0
+            ):
                 if route_seen_at is None:
                     route_seen_at = now
                 if now - route_seen_at >= args.route_dump_grace_seconds:
@@ -849,6 +1175,7 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
                 not jct_only
                 and not fct_only
                 and saw_jct
+                and expected_fct_ready
                 and jct_seen_at is not None
                 and now - jct_seen_at
                 > max(30, args.route_dump_grace_seconds + 5)
@@ -867,13 +1194,22 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
             time.sleep(1.0)
     wall_seconds = round(time.monotonic() - started, 3)
     jct = read_jct(run_dir / "EndToEnd.csv")
+    fct_records = count_file_lines(run_dir / "fct.txt")
     routing = parse_summary(log_path)
     if status == "success" and jct is None:
         status = "missing_jct"
+    if (
+        status == "success"
+        and args.expected_fct_count > 0
+        and fct_records < args.expected_fct_count
+    ):
+        status = "incomplete_fct"
 
     analysis = (
         {}
-        if jct_only or bool(getattr(args, "skip_analysis", False))
+        if jct_only
+        or fct_only
+        or bool(getattr(args, "skip_analysis", False))
         else summarize_run(run_dir)
     )
     if (
@@ -888,14 +1224,119 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
         "policy": policy,
         "spray_width": args.spray_width,
         "multi_qp_count": args.multi_qp_count,
+        "switch_dlb_lane_workers": (
+            args.switch_dlb_lane_workers
+            if policy == "spray_switch_dlb"
+            else 1
+        ),
+        "switch_dlb_lane_chunks": (
+            args.switch_dlb_lane_chunks
+            if policy == "spray_switch_dlb"
+            else 1
+        ),
+        "switch_dlb_lane_worker_min_mib": (
+            args.switch_dlb_lane_worker_min_mib
+            if policy == "spray_switch_dlb"
+            else 0
+        ),
+        "switch_dlb_lane_chunk_min_mib": (
+            args.switch_dlb_lane_chunk_min_mib
+            if policy == "spray_switch_dlb"
+            else 0
+        ),
+        "p2r_lane_latency_compensation_us": (
+            args.p2r_lane_latency_compensation_us
+            if policy == "spray_switch_dlb"
+            else 0
+        ),
         "packet_dlb_path_width": args.packet_dlb_path_width,
         "packet_dlb_balanced_three_hop": (
             args.packet_dlb_balanced_three_hop
         ),
         "packet_dlb_two_four_hop": args.packet_dlb_two_four_hop,
+        "packet_dlb_hop_aware": args.packet_dlb_hop_aware,
+        "packet_dlb_extra_hop_penalty_ns": max(
+            0, args.packet_dlb_extra_hop_penalty_ns
+        ),
+        "packet_window_bytes": max(0, args.packet_window_bytes),
         "packet_dlb_selective_credit": (
+			policy in {"spray_packet_dlb", "spray_packet_dlb_legacy", "spray_switch_dlb"}
+			and not args.disable_packet_dlb_selective_credit
+			and policy != "spray_packet_dlb_legacy"
+		),
+        "packet_dlb_out_of_order_completion": (
+			policy in {"spray_packet_dlb", "spray_packet_dlb_legacy", "spray_switch_dlb"}
+			and args.packet_dlb_out_of_order_completion
+			and policy != "spray_packet_dlb_legacy"
+		),
+        "packet_dlb_out_of_order_min_mib": (
+            args.packet_dlb_out_of_order_min_mib
+        ),
+        "p2r_capacity_pairing": (
+            policy == "spray_switch_dlb" and args.p2r_capacity_pairing
+        ),
+        "p2r_dynamic_endpoint_pairing": (
             policy == "spray_switch_dlb"
-            and not args.disable_packet_dlb_selective_credit
+            and args.p2r_dynamic_endpoint_pairing
+        ),
+        "p2r_cross_capacity_pairing": (
+            policy == "spray_switch_dlb"
+            and args.p2r_cross_capacity_pairing
+        ),
+        "p2r_source_completion_aware": (
+            policy == "spray_switch_dlb"
+            and args.p2r_source_completion_aware
+        ),
+        "switch_dlb_endpoint_eta": (
+            not args.disable_switch_dlb_endpoint_eta
+        ),
+        "switch_dlb_low_concurrency_legacy": (
+            not args.disable_switch_dlb_low_concurrency_legacy
+        ),
+        "switch_dlb_bulk_makespan": (
+            not args.disable_switch_dlb_bulk_makespan
+        ),
+        "switch_dlb_small_collective_makespan": (
+            not args.disable_switch_dlb_small_collective_makespan
+        ),
+        "switch_dlb_small_collective_min_mib": (
+            args.switch_dlb_small_collective_min_mib
+        ),
+        "switch_dlb_small_collective_max_mib": (
+            args.switch_dlb_small_collective_max_mib
+        ),
+        "switch_dlb_small_collective_min_active_qps": (
+            args.switch_dlb_small_collective_min_active_qps
+        ),
+        "switch_dlb_hybrid_makespan": (
+            args.switch_dlb_hybrid_makespan
+        ),
+        "switch_dlb_global_makespan": (
+            args.switch_dlb_global_makespan
+        ),
+        "switch_dlb_shared_source_ledger": (
+            args.switch_dlb_shared_source_ledger
+        ),
+        "switch_dlb_global_work_conserving_lanes": (
+            args.switch_dlb_global_work_conserving_lanes
+        ),
+        "switch_dlb_global_earliest_source_wakeup": (
+            args.switch_dlb_global_earliest_source_wakeup
+        ),
+        "switch_dlb_global_makespan_max_mib": (
+            args.switch_dlb_global_makespan_max_mib
+        ),
+        "switch_dlb_bulk_threshold_mib": (
+            args.switch_dlb_bulk_threshold_mib
+        ),
+        "switch_dlb_hybrid_indirect_min_mib": (
+            args.switch_dlb_hybrid_indirect_min_mib
+        ),
+        "switch_dlb_source_service_max_mib": (
+            args.switch_dlb_source_service_max_mib
+        ),
+        "switch_dlb_eager_prebind_max_mib": (
+            args.switch_dlb_eager_prebind_max_mib
         ),
         "dynamic_chunks": getattr(args, "dynamic_chunks", 8),
         "configured_flowlet_gap_ns": args.flowlet_gap_ns,
@@ -907,7 +1348,20 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
         "binary": str(args.binary),
         "threads": args.threads,
         "send_latency": args.send_latency,
+        "buffer_size_mib": args.buffer_size_mib,
+        "direct_qp_launch": direct_qp_launch,
+        "repeat_layer_cache": repeat_layer_cache,
+        "communicator_gate_summary": args.communicator_gate_summary,
         "send_window_enabled": not args.disable_send_window,
+        "pfc_output": args.pfc_output,
+        "bandwidth_monitor": args.bandwidth_monitor,
+        "bandwidth_monitor_interval_us": args.bandwidth_monitor_interval_us,
+        "bandwidth_monitor_end_us": args.bandwidth_monitor_end_us,
+        "qp_monitor": args.qp_monitor,
+        "qp_monitor_interval_us": args.qp_monitor_interval_us,
+        "qp_monitor_end_us": args.qp_monitor_end_us,
+        "expected_fct_count": args.expected_fct_count,
+        "fct_records": fct_records,
         "status": status,
         "return_code": return_code,
         "jct": jct if jct is not None else "missing",
@@ -916,6 +1370,13 @@ def run_one(args: argparse.Namespace, topology_name: str, policy: str) -> dict[s
     }
     row.update(routing)
     row.update(analysis)
+    if diffr:
+        row["policy"] = diffr
+        row["diffr_detour_cap_pct"] = args.diffr_detour_cap_pct
+        if args.diffr_detour_cap_pct < 100 and not (run_dir / "detour_budget.csv").is_file():
+            row["status"] = "missing_detour_budget"
+        if status == "success" and not (run_dir / "counters.csv").is_file():
+            row["status"] = "missing_diffr_telemetry"
     return row
 
 
@@ -947,8 +1408,8 @@ def write_report(path: Path, rows: Sequence[dict[str, object]]) -> None:
         "Path coverage compares observed paths with the largest local next-hop choice set, capped by spray width.",
         f"Workload: `{rows[0]['workload']}`" if rows else "",
         "",
-        "| Topology | Policy | Status | JCT (us) | vs ECMP | Source NICs/GPU | Source NIC byte share | Logical FCT p95 (ns) | Mean unique paths | Path coverage | Avoidable collision | Link max/mean | Link COV | Dynamic bindings | Flowlet decisions | Flowlet switches | Predicted path score p95 (ns) |",
-        "|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Topology | Policy | Status | JCT (us) | vs ECMP | Source NICs/GPU | Source NIC byte share | Logical FCT p95 (ns) | Mean unique paths | Path coverage | Avoidable collision | Route link max/mean | Sampled BW max/mean | Sampled BW interval max/mean | Link COV | Dynamic bindings | Flowlet decisions | Flowlet switches | Predicted path score p95 (ns) |",
+        "|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in rows:
         topology = str(row["topology"])
@@ -973,6 +1434,8 @@ def write_report(path: Path, rows: Sequence[dict[str, object]]) -> None:
                     format_metric(row.get("mean_path_coverage")),
                     format_metric(row.get("avoidable_collision_ratio")),
                     format_metric(row.get("link_max_mean_ratio")),
+                    format_metric(row.get("bandwidth_max_mean_ratio")),
+                    format_metric(row.get("bandwidth_interval_ratio_max")),
                     format_metric(row.get("link_bytes_cov")),
                     format_metric(row.get("dynamic_qp_bindings"), 0),
                     format_metric(row.get("flowlet_decisions"), 0),
@@ -1017,8 +1480,10 @@ def build_parser() -> argparse.ArgumentParser:
             "spray_dynamic_chunk",
             "spray_disjoint_chunk",
             "spray_packet_dlb",
+            "spray_packet_dlb_legacy",
             "spray_switch_dlb",
             "spray_multi_qp_dlb",
+            *DIFFR_MODES,
         ],
         default=[
             "ecmp",
@@ -1028,6 +1493,12 @@ def build_parser() -> argparse.ArgumentParser:
             "spray_flowlet",
         ],
     )
+    parser.add_argument("--diffr-tq", type=int, default=800000, help="detour threshold in egress bytes")
+    parser.add_argument("--diffr-seed", type=int, default=1)
+    parser.add_argument("--diffr-detour-cap-pct", type=int, default=100,
+                        help="Maximum percent of directed Leaf-pair payload on 6-hop routes (100: uncapped)")
+    parser.add_argument("--diffr-demand", type=Path, help="rows of srcLeaf dstLeaf q_numerator q_denominator")
+    parser.add_argument("--diffr-relay-scope", choices=["all_legal", "same_rail"], default="all_legal")
     parser.add_argument("--spray-width", type=int, default=4)
     parser.add_argument(
         "--multi-qp-count",
@@ -1036,6 +1507,64 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "fixed source-NIC QPs per logical fabric flow for "
             "spray_multi_qp_dlb (default: 4)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-lane-workers",
+        type=int,
+        default=1,
+        help=(
+            "parallel fixed-source QP workers beneath one logical "
+            "spray_switch_dlb flow (default: 1)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-lane-chunks",
+        type=int,
+        default=1,
+        help=(
+            "chunks in the shared spray_switch_dlb lane-worker pool; "
+            "values above the worker count enable dynamic work stealing "
+            "(default: 1, raised to the worker count by the backend)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-lane-worker-min-mib",
+        type=int,
+        default=0,
+        help=(
+            "minimum logical physical-flow size that is split across fixed "
+            "source-NIC lane workers; zero preserves all-size splitting "
+            "(default: 0)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-lane-chunk-min-mib",
+        type=int,
+        default=0,
+        help=(
+            "minimum logical physical-flow size that uses the dynamic "
+            "lane chunk pool (default: 0 MiB)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-path-candidate-width",
+        type=int,
+        default=2,
+        help=(
+            "internal Switch-DLB path candidates per destination NIC; "
+            "2 keeps one disjoint alternative (default: 2)"
+        ),
+    )
+    parser.add_argument(
+        "--p2r-lane-latency-compensation-us",
+        type=int,
+        default=0,
+        help=(
+            "shift bytes from P2R's 200G long-path workers to its two "
+            "100G short-path workers to compensate this propagation gap; "
+            "applies only to same-rail static three/four-worker flows "
+            "(default: 0)"
         ),
     )
     parser.add_argument(
@@ -1062,12 +1591,261 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--packet-dlb-hop-aware",
+        action="store_true",
+        help=(
+            "scan all candidate paths, prefer the shortest viable hop class, "
+            "and use a longer path only when its ETA gain exceeds the hop "
+            "penalty"
+        ),
+    )
+    parser.add_argument(
+        "--packet-dlb-extra-hop-penalty-ns",
+        type=int,
+        default=5000,
+        help=(
+            "additional per-hop margin for hop-aware packet DLB; default "
+            "5000 ns matches the 5 us inter-switch link delay"
+        ),
+    )
+    parser.add_argument(
         "--disable-packet-dlb-selective-credit",
         action="store_true",
         help=(
             "use cumulative ACK progress for the switch packet-DLB send "
             "window; the default returns the matching source-lane credit "
             "for every uniquely received packet"
+        ),
+    )
+    parser.add_argument(
+        "--packet-window-bytes",
+        type=int,
+        default=0,
+        help=(
+            "override cross-server packet-DLB windows in bytes; zero keeps "
+            "the normal BDP window (use 1000 for one ns-3 MTU)"
+        ),
+    )
+    parser.add_argument(
+        "--packet-dlb-out-of-order-completion",
+        action="store_true",
+        help=(
+            "complete a switch packet-DLB QP after every unique payload "
+            "byte has been independently credited, without waiting for "
+            "the cumulative ACK sequence to close all reorder gaps"
+        ),
+    )
+    parser.add_argument(
+        "--packet-dlb-out-of-order-min-mib",
+        type=int,
+        default=0,
+        help=(
+            "minimum physical QP size in MiB for out-of-order completion; "
+            "zero preserves the all-size behavior (default: 0)"
+        ),
+    )
+    parser.add_argument(
+        "--p2r-capacity-pairing",
+        action="store_true",
+        help=(
+            "use capacity-conserving P2R endpoint pairs and reserve the "
+            "selected destination NIC service time for every packet"
+        ),
+    )
+    parser.add_argument(
+        "--p2r-dynamic-endpoint-pairing",
+        action="store_true",
+        help=(
+            "let P2R packets select any reachable destination NIC using "
+            "live end-to-end ETA and per-destination service reservations; "
+            "requires --p2r-capacity-pairing"
+        ),
+    )
+    parser.add_argument(
+        "--p2r-cross-capacity-pairing",
+        action="store_true",
+        help=(
+            "pair P2R's 200G source lane with both 100G destination lanes "
+            "and its two 100G source lanes with the 200G destination lane"
+        ),
+    )
+    parser.add_argument(
+        "--p2r-source-completion-aware",
+        action="store_true",
+        help=(
+            "include source-NIC serialization of the remaining QP bytes in "
+            "P2R switch-DLB path selection for 8-16 MiB physical QPs"
+        ),
+    )
+    parser.add_argument(
+        "--p2r-hybrid-endpoint-pairing",
+        action="store_true",
+        help=(
+            "allow all reachable P2R destination NICs and let switch-DLB "
+            "choose 2+4 or 3+3 using live source and destination ETA"
+        ),
+    )
+    parser.add_argument(
+        "--disable-switch-dlb-endpoint-eta",
+        action="store_true",
+        help=(
+            "use the legacy source-local switch-DLB score instead of "
+            "including the selected destination NIC's projected finish time"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-asymmetric-live-eta",
+        action="store_true",
+        help=(
+            "use live ETA for equal-rate source lanes whose shortest path "
+            "lengths differ, while retaining makespan planning elsewhere"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-global-work-conserving-lanes",
+        action="store_true",
+        help=(
+            "prefer an immediately ready source lane during global "
+            "makespan bulk scheduling before comparing equal-readiness ETAs"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-global-earliest-source-wakeup",
+        action="store_true",
+        help=(
+            "when every source lane is busy, attach a one-QP global "
+            "makespan transfer to the lane that becomes sendable first"
+        ),
+    )
+    parser.add_argument(
+        "--disable-switch-dlb-low-concurrency-legacy",
+        action="store_true",
+        help=(
+            "use endpoint ETA even when a host has only one active large "
+            "fabric QP"
+        ),
+    )
+    parser.add_argument(
+        "--disable-switch-dlb-bulk-makespan",
+        action="store_true",
+        help=(
+            "disable the QP-local bulk-flow completion score and use pure "
+            "next-packet endpoint ETA for every message size"
+        ),
+    )
+    parser.add_argument(
+        "--disable-switch-dlb-small-collective-makespan",
+        action="store_true",
+        help=(
+            "disable automatic makespan planning for concurrent small "
+            "cross-server QPs"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-small-collective-min-mib",
+        type=int,
+        default=1,
+        help=(
+            "minimum physical QP size in MiB for automatic small-collective "
+            "makespan planning (default: 1)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-small-collective-min-active-qps",
+        type=int,
+        default=2,
+        help=(
+            "minimum simultaneous cross-server QPs per source for automatic "
+            "small-collective makespan planning (default: 2)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-small-collective-max-mib",
+        type=int,
+        default=0,
+        help=(
+            "exclusive upper size bound for concurrency-gated small "
+            "collectives; zero keeps the bulk threshold as the bound "
+            "(default: 0)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-hybrid-makespan",
+        action="store_true",
+        help=(
+            "use the bulk-flow score for heterogeneous-rate or direct paths, "
+            "and for sufficiently large indirect flows when striping has a "
+            "predicted completion-time advantage"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-global-makespan",
+        action="store_true",
+        help=(
+            "schedule committed packets from every source QP against shared "
+            "source- and destination-NIC virtual finish times"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-shared-source-ledger",
+        action="store_true",
+        help=(
+            "share rate-normalized source-NIC virtual finish times between "
+            "global and QP-local switch-DLB makespan planners"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-reserve-all-path-edges",
+        action="store_true",
+        help=(
+            "reserve source, transit, and destination edges in the shared "
+            "virtual-finish ledger when committing a packet path"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-global-makespan-max-mib",
+        type=int,
+        default=8,
+        help=(
+            "exclusive physical-QP size limit in MiB for global makespan; "
+            "zero applies it to every size (default: 8)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-bulk-threshold-mib",
+        type=int,
+        default=8,
+        help=(
+            "minimum physical QP size in MiB that uses the bulk-flow "
+            "makespan score (default: 8)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-hybrid-indirect-min-mib",
+        type=int,
+        default=8,
+        help=(
+            "minimum physical QP size in MiB at which hybrid makespan may "
+            "stripe equal-rate indirect paths (default: 8)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-source-service-max-mib",
+        type=int,
+        default=16,
+        help=(
+            "largest physical QP in MiB that may use source-service and "
+            "P2R source-completion scoring (default: 16)"
+        ),
+    )
+    parser.add_argument(
+        "--switch-dlb-eager-prebind-max-mib",
+        type=int,
+        default=16,
+        help=(
+            "largest physical QP in MiB whose next packet is bound after "
+            "the previous send; 0 keeps dequeue-time late binding for all "
+            "QPs (default: 16)"
         ),
     )
     parser.add_argument(
@@ -1089,12 +1867,46 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--flowlet-hysteresis-ns", type=int, default=500)
     parser.add_argument(
         "--pxn-policy",
-        choices=["off", "force", "fallback", "aggregate"],
+        choices=["off", "force", "fallback", "balanced", "aggregate"],
         default="off",
-        help="PXN policy passed to NS3; fallback uses PXN only when no direct route exists",
+        help="fallback and balanced prefer direct routes; balanced spreads proxy bytes across reachable destination GPUs",
+    )
+    parser.add_argument(
+        "--nvls-enable",
+        action="store_true",
+        help="enable NVLS algorithm selection for eligible H100/H800 AllReduce groups",
     )
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--buffer-size-mib", type=int, default=32)
+    parser.add_argument(
+        "--direct-qp-launch",
+        action="store_true",
+        help=(
+            "schedule RdmaDriver queue-pair creation directly instead of "
+            "retaining one ns-3 Application per physical flow"
+        ),
+    )
+    parser.add_argument(
+        "--repeat-layer-cache",
+        action="store_true",
+        help=(
+            "simulate the first matching collective layer and replay its "
+            "duration for later identical layers"
+        ),
+    )
+    parser.add_argument(
+        "--communicator-gate-summary",
+        action="store_true",
+        help=(
+            "summarize per-communicator and per-layer wait time without "
+            "printing every gate event"
+        ),
+    )
+    parser.add_argument(
+        "--pfc-output",
+        action="store_true",
+        help="record PFC pause/resume events in each run directory",
+    )
     parser.add_argument(
         "--global-bdp-window",
         action="store_true",
@@ -1112,6 +1924,43 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--send-latency", type=int, default=3)
+    parser.add_argument(
+        "--bandwidth-monitor",
+        action="store_true",
+        help=(
+            "record compact per-port bandwidth samples without enabling "
+            "per-QP route dumps"
+        ),
+    )
+    parser.add_argument(
+        "--bandwidth-monitor-interval-us",
+        type=int,
+        default=50,
+        help="bandwidth monitor sampling interval in microseconds",
+    )
+    parser.add_argument(
+        "--bandwidth-monitor-end-us",
+        type=int,
+        default=20000,
+        help="stop bandwidth monitoring at this simulated time",
+    )
+    parser.add_argument(
+        "--qp-monitor",
+        action="store_true",
+        help="record per-QP rate changes and cumulative CNP counts",
+    )
+    parser.add_argument(
+        "--qp-monitor-interval-us",
+        type=int,
+        default=10,
+        help="QP rate/CNP monitor sampling interval in microseconds",
+    )
+    parser.add_argument(
+        "--qp-monitor-end-us",
+        type=int,
+        default=20000,
+        help="stop QP rate/CNP monitoring at this simulated time",
+    )
     parser.add_argument("--timeout", type=int, default=7200)
     parser.add_argument("--route-dump-interval-ms", type=int, default=2000)
     parser.add_argument("--route-dump-grace-seconds", type=int, default=3)
@@ -1120,6 +1969,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=10,
         help="in FCT-only mode, stop after JCT once fct.txt stays unchanged this long",
+    )
+    parser.add_argument(
+        "--expected-fct-count",
+        type=int,
+        default=0,
+        help=(
+            "wait for at least this many fct.txt records before terminating "
+            "after JCT; 0 keeps the legacy completion behavior"
+        ),
     )
     output_group = parser.add_mutually_exclusive_group()
     output_group.add_argument(
@@ -1131,6 +1989,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--fct-only",
         action="store_true",
         help="save FCT without route/subflow dumps and stop after final JCT",
+    )
+    parser.add_argument(
+        "--jct-routing-stats",
+        action="store_true",
+        help=(
+            "retain in-memory DLB summary counters in JCT-only mode without "
+            "enabling per-packet route or FCT output"
+        ),
+    )
+    parser.add_argument(
+        "--packet-dlb-path-stats",
+        action="store_true",
+        help=(
+            "write aggregate packet-DLB path counters without enabling FCT, "
+            "subflow, or per-packet route dumps"
+        ),
     )
     parser.add_argument(
         "--no-fct-output",
@@ -1159,27 +2033,86 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise SystemExit("--spray-width must be between 1 and 16")
     if not 1 <= args.multi_qp_count <= 16:
         raise SystemExit("--multi-qp-count must be between 1 and 16")
+    if not 1 <= args.switch_dlb_lane_workers <= 16:
+        raise SystemExit(
+            "--switch-dlb-lane-workers must be between 1 and 16"
+        )
+    if not 1 <= args.switch_dlb_lane_chunks <= 256:
+        raise SystemExit(
+            "--switch-dlb-lane-chunks must be between 1 and 256"
+        )
+    if args.switch_dlb_lane_chunk_min_mib < 0:
+        raise SystemExit(
+            "--switch-dlb-lane-chunk-min-mib must be non-negative"
+        )
+    if not 1 <= args.switch_dlb_path_candidate_width <= 64:
+        raise SystemExit(
+            "--switch-dlb-path-candidate-width must be between 1 and 64"
+        )
+    if args.switch_dlb_lane_worker_min_mib < 0:
+        raise SystemExit(
+            "--switch-dlb-lane-worker-min-mib must be non-negative"
+        )
+    if args.p2r_lane_latency_compensation_us < 0:
+        raise SystemExit(
+            "--p2r-lane-latency-compensation-us must be non-negative"
+        )
     if not 1 <= args.packet_dlb_path_width <= 64:
         raise SystemExit("--packet-dlb-path-width must be between 1 and 64")
     if not 1 <= args.dynamic_chunks <= 256:
         raise SystemExit("--dynamic-chunks must be between 1 and 256")
+    if args.bandwidth_monitor_interval_us <= 0:
+        raise SystemExit("--bandwidth-monitor-interval-us must be positive")
+    if args.bandwidth_monitor_end_us <= 0:
+        raise SystemExit("--bandwidth-monitor-end-us must be positive")
+    if args.qp_monitor_interval_us <= 0:
+        raise SystemExit("--qp-monitor-interval-us must be positive")
+    if args.qp_monitor_end_us <= 0:
+        raise SystemExit("--qp-monitor-end-us must be positive")
     if (
         args.threads < 1
         or args.buffer_size_mib < 1
         or args.timeout < 1
         or args.send_latency < 0
+        or args.switch_dlb_bulk_threshold_mib < 0
+        or args.packet_dlb_out_of_order_min_mib < 0
+        or args.switch_dlb_small_collective_min_mib < 0
+        or args.switch_dlb_small_collective_max_mib < 0
+        or args.switch_dlb_small_collective_min_active_qps < 1
+        or args.switch_dlb_global_makespan_max_mib < 0
+        or args.switch_dlb_hybrid_indirect_min_mib < 0
+        or args.switch_dlb_source_service_max_mib < 0
+        or args.switch_dlb_eager_prebind_max_mib < 0
         or args.flowlet_gap_ns < 0
         or args.flowlet_bytes < 0
         or args.flowlet_hysteresis_ns < 0
         or args.route_dump_interval_ms < 1
         or args.route_dump_grace_seconds < 0
         or args.fct_idle_grace_seconds < 1
+        or args.expected_fct_count < 0
     ):
         raise SystemExit(
-            "threads/buffer-size/timeout must be positive and latency non-negative"
+            "threads/buffer-size/timeout must be positive and latency/threshold "
+            "values non-negative"
+        )
+    if (
+        args.switch_dlb_small_collective_max_mib > 0
+        and args.switch_dlb_small_collective_max_mib
+        <= args.switch_dlb_small_collective_min_mib
+    ):
+        raise SystemExit(
+            "--switch-dlb-small-collective-max-mib must exceed the minimum"
         )
     if args.fct_only and args.no_fct_output:
         raise SystemExit("--fct-only and --no-fct-output cannot be combined")
+    if args.p2r_dynamic_endpoint_pairing and not args.p2r_capacity_pairing:
+        raise SystemExit(
+            "--p2r-dynamic-endpoint-pairing requires --p2r-capacity-pairing"
+        )
+    if args.p2r_cross_capacity_pairing and not args.p2r_capacity_pairing:
+        raise SystemExit(
+            "--p2r-cross-capacity-pairing requires --p2r-capacity-pairing"
+        )
     validate_inputs([args.binary, args.workload, *(TOPOLOGIES[name] for name in args.topologies)])
 
     args.output_dir.mkdir(parents=True, exist_ok=True)

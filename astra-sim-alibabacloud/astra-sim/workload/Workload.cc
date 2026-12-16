@@ -6,10 +6,242 @@ LICENSE file in the root directory of this source tree.
 #include "Workload.hh"
 #include "CSVWriter.hh"
 #include "Layer.hh"
+#include "Pipeline.hh"
 #include "astra-sim/system/MockNcclLog.h"
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+#if defined(NS3_MTP)
+#include "ns3/packet-dlb-tag.h"
+#endif
 
 namespace AstraSim {
+namespace {
+constexpr int kCommunicatorInstanceStride = 16;
+
+int parse_communicator_instance(std::string& communication_type) {
+  const size_t separator = communication_type.rfind('#');
+  if (separator == std::string::npos) {
+    return 0;
+  }
+  const std::string suffix = communication_type.substr(separator + 1);
+  if (suffix.empty()) {
+    throw std::runtime_error("empty communicator instance suffix");
+  }
+  size_t parsed = 0;
+  const int instance = std::stoi(suffix, &parsed);
+  if (parsed != suffix.size() || instance < 0) {
+    throw std::runtime_error(
+        "invalid communicator instance suffix: " + suffix);
+  }
+  communication_type.erase(separator);
+  return instance;
+}
+
+bool communicator_gate_debug_enabled() {
+  static const bool enabled = std::getenv("AS_COMMUNICATOR_GATE_DEBUG") != NULL;
+  return enabled;
+}
+
+bool communicator_gate_summary_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("AS_COMMUNICATOR_GATE_SUMMARY");
+    return value != NULL && value[0] != '\0' && std::string(value) != "0";
+  }();
+  return enabled;
+}
+
+const char* communicator_name(int communicator) {
+  switch (static_cast<MockNccl::GroupType>(
+      communicator % kCommunicatorInstanceStride)) {
+    case MockNccl::GroupType::TP:
+      return "TP";
+    case MockNccl::GroupType::DP:
+      return "DP";
+    case MockNccl::GroupType::PP:
+      return "PP";
+    case MockNccl::GroupType::EP:
+      return "EP";
+    case MockNccl::GroupType::DP_EP:
+      return "DP_EP";
+    case MockNccl::GroupType::NONE:
+      return "NONE";
+  }
+  return "UNKNOWN";
+}
+
+struct CommunicatorGateWaitState {
+  bool active = false;
+  Tick start_tick = 0;
+  int layer_num = -1;
+  std::string phase;
+};
+
+struct CommunicatorGateWaitStats {
+  uint64_t count = 0;
+  Tick total_ticks = 0;
+  Tick max_ticks = 0;
+};
+
+using GateWaitKey = std::pair<int, int>;  // rank, communicator
+using GateLayerKey = std::tuple<int, int, std::string>;  // communicator, layer, phase
+
+std::mutex communicator_gate_summary_mutex;
+std::map<GateWaitKey, CommunicatorGateWaitState> communicator_gate_waits;
+std::map<int, CommunicatorGateWaitStats> communicator_gate_totals;
+std::map<GateWaitKey, CommunicatorGateWaitStats> communicator_gate_rank_totals;
+std::map<GateLayerKey, CommunicatorGateWaitStats> communicator_gate_layer_totals;
+std::atomic<size_t> completed_rank_workloads{0};
+std::atomic<bool> global_workload_report_started{false};
+std::mutex global_workload_completion_mutex;
+std::map<int, Tick> global_workload_completion_ticks;
+
+void record_global_workload_completion(int rank, Tick completion_tick) {
+  std::lock_guard<std::mutex> lock(global_workload_completion_mutex);
+  global_workload_completion_ticks[rank] = completion_tick;
+}
+
+void print_global_workload_completion_summary() {
+  std::vector<std::pair<int, Tick>> completions;
+  {
+    std::lock_guard<std::mutex> lock(global_workload_completion_mutex);
+    completions.assign(
+        global_workload_completion_ticks.begin(),
+        global_workload_completion_ticks.end());
+  }
+  if (completions.empty()) {
+    return;
+  }
+  std::sort(
+      completions.begin(),
+      completions.end(),
+      [](const std::pair<int, Tick>& lhs, const std::pair<int, Tick>& rhs) {
+        return lhs.second > rhs.second;
+      });
+  const Tick maximum = completions.front().second;
+  const Tick minimum = completions.back().second;
+  std::cout << "[global workload completion] ranks=" << completions.size()
+            << " min_tick=" << minimum
+            << " max_tick=" << maximum
+            << " spread_ticks=" << maximum - minimum << std::endl;
+  const size_t limit = std::min<size_t>(8, completions.size());
+  for (size_t index = 0; index < limit; ++index) {
+    std::cout << "[global workload slow rank] rank="
+              << completions[index].first
+              << " completion_tick=" << completions[index].second
+              << " behind_min_ticks="
+              << completions[index].second - minimum << std::endl;
+  }
+}
+
+void begin_communicator_gate_wait(
+    int rank,
+    int communicator,
+    int layer_num,
+    const char* phase) {
+  if (!communicator_gate_summary_enabled()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(communicator_gate_summary_mutex);
+  CommunicatorGateWaitState& wait =
+      communicator_gate_waits[GateWaitKey(rank, communicator)];
+  if (wait.active) {
+    return;
+  }
+  wait.active = true;
+  wait.start_tick = Sys::boostedTick();
+  wait.layer_num = layer_num;
+  wait.phase = phase;
+}
+
+void finish_communicator_gate_wait(int rank, int communicator) {
+  if (!communicator_gate_summary_enabled()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(communicator_gate_summary_mutex);
+  const GateWaitKey wait_key(rank, communicator);
+  std::map<GateWaitKey, CommunicatorGateWaitState>::iterator wait_it =
+      communicator_gate_waits.find(wait_key);
+  if (wait_it == communicator_gate_waits.end() || !wait_it->second.active) {
+    return;
+  }
+
+  CommunicatorGateWaitState& wait = wait_it->second;
+  const Tick now = Sys::boostedTick();
+  const Tick duration = now >= wait.start_tick ? now - wait.start_tick : 0;
+  const GateLayerKey layer_key(communicator, wait.layer_num, wait.phase);
+  CommunicatorGateWaitStats* stats[] = {
+      &communicator_gate_totals[communicator],
+      &communicator_gate_rank_totals[wait_key],
+      &communicator_gate_layer_totals[layer_key]};
+  for (CommunicatorGateWaitStats* stat : stats) {
+    ++stat->count;
+    stat->total_ticks += duration;
+    stat->max_ticks = std::max(stat->max_ticks, duration);
+  }
+  wait.active = false;
+}
+
+void print_communicator_gate_summary() {
+  if (!communicator_gate_summary_enabled()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(communicator_gate_summary_mutex);
+  for (const auto& communicator_entry : communicator_gate_totals) {
+    const int communicator = communicator_entry.first;
+    const CommunicatorGateWaitStats& total = communicator_entry.second;
+    int max_rank = -1;
+    Tick max_rank_ticks = 0;
+    for (const auto& rank_entry : communicator_gate_rank_totals) {
+      if (rank_entry.first.second == communicator &&
+          rank_entry.second.total_ticks > max_rank_ticks) {
+        max_rank = rank_entry.first.first;
+        max_rank_ticks = rank_entry.second.total_ticks;
+      }
+    }
+    std::cout << "[communicator gate summary] communicator="
+              << communicator_name(communicator)
+              << " wait_count=" << total.count
+              << " total_ticks=" << total.total_ticks
+              << " max_rank_ticks=" << max_rank_ticks
+              << " max_rank=" << max_rank
+              << " max_single_wait_ticks=" << total.max_ticks << std::endl;
+  }
+
+  std::vector<std::pair<GateLayerKey, CommunicatorGateWaitStats>> slow_layers(
+      communicator_gate_layer_totals.begin(),
+      communicator_gate_layer_totals.end());
+  std::sort(
+      slow_layers.begin(),
+      slow_layers.end(),
+      [](const std::pair<GateLayerKey, CommunicatorGateWaitStats>& lhs,
+         const std::pair<GateLayerKey, CommunicatorGateWaitStats>& rhs) {
+        return lhs.second.total_ticks > rhs.second.total_ticks;
+      });
+  const size_t limit = std::min<size_t>(24, slow_layers.size());
+  for (size_t i = 0; i < limit; ++i) {
+    const GateLayerKey& key = slow_layers[i].first;
+    const CommunicatorGateWaitStats& stat = slow_layers[i].second;
+    std::cout << "[communicator gate slow] communicator="
+              << communicator_name(std::get<0>(key))
+              << " layer=" << std::get<1>(key)
+              << " phase=" << std::get<2>(key)
+              << " wait_count=" << stat.count
+              << " total_ticks=" << stat.total_ticks
+              << " max_wait_ticks=" << stat.max_ticks << std::endl;
+  }
+}
+} // namespace
+
 Workload::~Workload() {
+  delete pipeline;
   if (end_to_end != nullptr) {
     delete end_to_end;
   }
@@ -61,6 +293,7 @@ Workload::Workload(
   this->total_rows = total_rows;
   this->run_name = run_name;
   this->registered_for_finished_streams = false;
+  this->completion_recorded = false;
   #ifndef PHY_MTP
   if (generator->id == 0 && seprate_log) {
     std::cout << "stat path: " << path << " ,total rows: " << total_rows
@@ -75,6 +308,45 @@ Workload::Workload(
   }
   #endif
 }
+bool Workload::try_acquire_communicator(
+    int communicator,
+    int layer_num,
+    const char* phase) {
+  if (active_communicators.count(communicator) != 0) {
+    waiting_communicators.insert(communicator);
+    begin_communicator_gate_wait(
+        generator->id, communicator, layer_num, phase);
+    if (generator->id == 0 && communicator_gate_debug_enabled()) {
+      std::cout << "[communicator gate] wait "
+                << communicator_name(communicator) << " at tick "
+                << Sys::boostedTick() << std::endl;
+    }
+    return false;
+  }
+  finish_communicator_gate_wait(generator->id, communicator);
+  active_communicators.insert(communicator);
+  if (generator->id == 0 && communicator_gate_debug_enabled()) {
+    std::cout << "[communicator gate] acquire "
+              << communicator_name(communicator) << " at tick "
+              << Sys::boostedTick() << std::endl;
+  }
+  return true;
+}
+
+void Workload::release_communicator(int communicator) {
+  if (active_communicators.erase(communicator) == 0) {
+    return;
+  }
+  if (generator->id == 0 && communicator_gate_debug_enabled()) {
+    std::cout << "[communicator gate] release "
+              << communicator_name(communicator) << " at tick "
+              << Sys::boostedTick() << std::endl;
+  }
+  if (waiting_communicators.erase(communicator) != 0) {
+    generator->register_event(this, EventType::General, NULL, 1);
+  }
+}
+
 void Workload::initialize_stat_files() {
   #ifdef NS3_MPI
   detailed->initialize_csv(SIZE * total_rows + 20, 50);
@@ -85,6 +357,10 @@ void Workload::initialize_stat_files() {
   end_to_end->initialize_csv(SIZE * total_rows + 20, 50);
 }
 void Workload::call(EventType event, CallData* data) {
+  if (pipeline != nullptr) {
+    pipeline->wake();
+    return;
+  }
   if (counter > 0) {
     if(generator->id == 0) std::cout << "counter > 0" << std::endl;
     generator->try_register_event(
@@ -118,6 +394,17 @@ void Workload::call(EventType event, CallData* data) {
   }
 }
 void Workload::report() {
+  if (pipeline != nullptr) {
+    for (Sys* system : Sys::all_generators) {
+      if (system && system->workload && system->workload->pipeline) {
+        system->workload->pipeline->report();
+      }
+    }
+  }
+#if defined(NS3_MTP)
+  // Persist packet diagnostics before the JCT-only runner can stop teardown.
+  ns3::DumpRoutingAudit();
+#endif
   double total_compute = 0;
   double total_exposed = 0;
   // #ifdef ANALYTI
@@ -184,6 +471,7 @@ void Workload::report() {
   std::cout << "*************************" << std::endl;
   std::cout << "all passes finished at time: " << Sys::boostedTick()
             << ", id of first layer: " << layers[0]->id << std::endl;
+  print_communicator_gate_summary();
   generator->NI->pass_front_end_report(astraSimDataAPI);
 #if defined(NS3_MTP) || defined(NS3_MPI) || defined(HTSIM_BACKEND)
   generator->workload_reported = true;
@@ -232,11 +520,28 @@ void Workload::check_for_sim_end() {
     }
     if (generator->streams_finished == generator->streams_injected) {
       #ifndef PHY_MTP
-      if (generator->id == 0) {
-        report();
+      if (!completion_recorded) {
+        completion_recorded = true;
+        record_global_workload_completion(
+            generator->id, Sys::boostedTick());
+        generator->workload_finished();
+        const size_t completed =
+            completed_rank_workloads.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (completed == Sys::all_generators.size()) {
+          bool expected = false;
+          if (global_workload_report_started.compare_exchange_strong(
+                  expected, true, std::memory_order_acq_rel) &&
+              !Sys::all_generators.empty() &&
+              Sys::all_generators[0] != nullptr &&
+              Sys::all_generators[0]->workload != nullptr) {
+            print_global_workload_completion_summary();
+            Sys::all_generators[0]->workload->report();
+          }
+        }
       }
-      #endif
+      #else
       generator->workload_finished();
+      #endif
       return;
     }
   }
@@ -821,6 +1126,9 @@ void Workload::iterate_hybrid_parallel_Transformer_fwd_in_bckwd() {
       return;
     }
     if (!collective_issued) {
+      if (!layers[index]->try_acquire_fwd_communicator()) {
+        return;
+      }
       collective_issued = true;
       if(layers[index]->fwd_pass_comm_size < 4096 && layers[index]->fwd_pass_comm_size >0){
         layers[index]->fwd_pass_comm_size = 4096;
@@ -850,6 +1158,9 @@ void Workload::iterate_hybrid_parallel_Transformer_fwd_in_bckwd() {
       return;
     }
     if (!collective_issued) {
+      if (!layers[index]->try_acquire_weight_grad_communicator()) {
+        return;
+      }
       collective_issued = true;
       layers[index]->issue_weight_grad_comm(
           SchedulingPolicy::FIFO, CollectiveBarrier::Non_Blocking);
@@ -901,6 +1212,9 @@ void Workload::iterate_hybrid_parallel_Transformer_fwd_in_bckwd() {
       return;
     }
     if (!collective_issued) {
+      if (!layers[index]->try_acquire_input_grad_communicator()) {
+        return;
+      }
       collective_issued = true;
       layers[index]->issue_input_grad_comm(
           SchedulingPolicy::LIFO, CollectiveBarrier::Blocking);
@@ -926,6 +1240,9 @@ void Workload::iterate_hybrid_parallel_Transformer_fwd_in_bckwd() {
       return;
     }
     if (!collective_issued) {
+      if (!layers[index]->try_acquire_fwd_communicator()) {
+        return;
+      }
       collective_issued = true;
       layers[index]->issue_forward_pass_comm(
           SchedulingPolicy::None, CollectiveBarrier::Blocking);
@@ -1321,6 +1638,13 @@ bool Workload::initialize_workload(std::string name) {
     Tick wg_update_time;
     inFile >> wg_update_time;
 
+    const int fp_communicator_instance =
+        parse_communicator_instance(fp_comm_type_s);
+    const int ig_communicator_instance =
+        parse_communicator_instance(ig_comm_type_s);
+    const int wg_communicator_instance =
+        parse_communicator_instance(wg_comm_type_s);
+
     ParallelismPolicy specific_policy = ParallelismPolicy::None;
     std::map<std::string, std::vector<bool>> selected_involved_dimensions;
     ComType fp_type = ComType::None;
@@ -1543,6 +1867,9 @@ bool Workload::initialize_workload(std::string name) {
         selected_involved_dimensions["wg"],
         wg_update_time,
         specific_policy);
+    l->fwd_communicator_instance = fp_communicator_instance;
+    l->input_grad_communicator_instance = ig_communicator_instance;
+    l->weight_grad_communicator_instance = wg_communicator_instance;
     if (checkpoints.find(i) != checkpoints.end()) {
       l->is_checkpoint = true;
     }
@@ -1559,6 +1886,20 @@ bool Workload::initialize_workload(std::string name) {
               << " ,comm scale: " << generator->comm_scale << std::endl;
   }
   inFile.close();
+  std::string pp_schedule;
+  std::string pp_ranges;
+  for (size_t i = 1; i + 1 < tokens.size(); ++i) {
+    if (tokens[i] == "pp_schedule:") pp_schedule = tokens[i + 1];
+    if (tokens[i] == "pp_microbatch_ranges:") pp_ranges = tokens[i + 1];
+  }
+  if (!pp_schedule.empty()) {
+    if (parallelismPolicy != ParallelismPolicy::TransformerFwdInBckwd ||
+        !checkpoints.empty() || !need_checkpoint_initiation.empty()) {
+      throw std::runtime_error(
+          "explicit PP requires a non-checkpointed TransformerFwdInBckwd profile");
+    }
+    pipeline = new Pipeline(this, pp_schedule, pp_ranges);
+  }
   return true;
 }
 void Workload::fire() {

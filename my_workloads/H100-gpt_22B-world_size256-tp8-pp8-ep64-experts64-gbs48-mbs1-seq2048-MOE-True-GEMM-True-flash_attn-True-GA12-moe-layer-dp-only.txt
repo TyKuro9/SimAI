@@ -1,0 +1,4 @@
+HYBRID_TRANSFORMER_FWD_IN_BCKWD model_parallel_NPU_group: 8 ep: 64 pp: 8 vpp: 6 ga: 12 all_gpus: 256 checkpoints: 0 checkpoint_initiates: 0 pp_comm: 3145728.0
+2
+mlp_dp_reduce_scatter	-1	1	NONE	0	1	REDUCESCATTER	50331648	1	NONE	0	100
+mlp_dp_all_gather	-1	1	NONE	0	1	ALLGATHER	50331648	1	NONE	0	100

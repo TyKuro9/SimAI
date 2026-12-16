@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive a smaller-GA SimAI workload while preserving per-layer records."""
+"""Derive a SimAI workload with a different gradient-accumulation count."""
 
 from __future__ import annotations
 
@@ -32,8 +32,8 @@ def derive_workload(
     if match is None:
         raise ValueError(f"{source} header has no GA field")
     source_ga = int(match.group(1))
-    if not 1 <= target_ga <= source_ga:
-        raise ValueError(f"target GA must be between 1 and {source_ga}")
+    if target_ga < 1:
+        raise ValueError("target GA must be positive")
 
     declared_records = int(lines[1])
     records = lines[2:]
@@ -67,9 +67,23 @@ def derive_workload(
     if block_end > len(records):
         raise ValueError("last GA block extends beyond the workload")
     suffix = records[block_end:]
-    selected_blocks = records[
-        marker_positions[0] : marker_positions[0] + target_ga * block_size
+    source_blocks = [
+        records[
+            marker_positions[0] + index * block_size :
+            marker_positions[0] + (index + 1) * block_size
+        ]
+        for index in range(source_ga)
     ]
+    if target_ga <= source_ga:
+        target_blocks = source_blocks[:target_ga]
+    else:
+        steady_block = source_blocks[1]
+        if any(block != steady_block for block in source_blocks[2:]):
+            raise ValueError(
+                "cannot expand GA: source blocks after the first are not identical"
+            )
+        target_blocks = [source_blocks[0]] + [steady_block] * (target_ga - 1)
+    selected_blocks = [record for block in target_blocks for record in block]
     output_records = prefix + selected_blocks + suffix
     output_header = GA_RE.sub(f"ga: {target_ga}", lines[0], count=1)
     if target_world_size is not None:
